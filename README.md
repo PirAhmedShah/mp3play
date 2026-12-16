@@ -2,6 +2,8 @@
 
 A modal terminal audio player for Linux built on GStreamer. Point it at a folder, audio files, or a playlist and play directly from the shell without a background daemon.
 
+![mp3play dashboard with spectrum visualizer](images/dashboard_visualizer.png)
+
 ## Features
 
 - Multi-format playback via GStreamer (`.mp3`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.wav`, `.aac`, `.wma`, `.webm`, `.aiff`) with gapless track transitions.
@@ -13,6 +15,20 @@ A modal terminal audio player for Linux built on GStreamer. Point it at a folder
 - Playlist tools: Up-Next queue, smart shuffle, `off`/`all`/`one` repeat, live sort and filter, favorites, named bookmarks, sleep timer (by time or track count), and `.m3u`/`.m3u8`/`.pls` import/export.
 - Fast metadata reader (binary ID3v2/FLAC/OGG parsers + async `GstPbutils.Discoverer`) backed by a local SQLite cache.
 - Session persistence (`--resume`) and MPRIS2 D-Bus integration (`playerctl` and desktop media keys).
+
+## Screenshots
+
+| 10-Band Equalizer | Live Fuzzy Search |
+| --- | --- |
+| ![10-band graphic equalizer](images/eq.png) | ![Live fuzzy search](images/live_search.png) |
+
+| Dashboard (visualizer off) |
+| --- |
+| ![Dashboard view without visualizer](images/dashboard.png) |
+
+**Compact inline HUD (`--compact`)**
+
+![Compact inline HUD](images/compact_view.png)
 
 ## Requirements
 
