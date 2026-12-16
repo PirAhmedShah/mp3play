@@ -1,0 +1,143 @@
+# mp3play
+
+A modal terminal audio player for Linux built on GStreamer. Point it at a folder, audio files, or a playlist and play directly from the shell without a background daemon.
+
+## Features
+
+- Multi-format playback via GStreamer (`.mp3`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.wav`, `.aac`, `.wma`, `.webm`, `.aiff`) with gapless track transitions.
+- Live DSP chain: 10-band graphic equalizer with 12 presets, pitch-preserving playback speed (`0.25x` to `4.0x`), ReplayGain with limiter, stereo balance, and A-B looping.
+- Real-time FFT spectrum visualizer processed with NumPy (`bars`, `mirror`, `peaks`, `wave`, `off`).
+- Terminal album cover art rendered with Pillow half-block 24-bit color (falls back cleanly on 256-color, 16-color, or `NO_COLOR`).
+- Two switchable views: full-screen interactive dashboard (`--dashboard`) and inline scrollback HUD (`--compact`).
+- Vim-style modal input (`NORMAL`, `MENU`, `SEARCH`, `PLAYLIST`, `EQ`, `HELP`) with command history, tab completion, and fuzzy search.
+- Playlist tools: Up-Next queue, smart shuffle, `off`/`all`/`one` repeat, live sort and filter, favorites, named bookmarks, sleep timer (by time or track count), and `.m3u`/`.m3u8`/`.pls` import/export.
+- Fast metadata reader (binary ID3v2/FLAC/OGG parsers + async `GstPbutils.Discoverer`) backed by a local SQLite cache.
+- Session persistence (`--resume`) and MPRIS2 D-Bus integration (`playerctl` and desktop media keys).
+
+## Requirements
+
+- Linux with Python 3.10+
+- GStreamer 1.0 with `PyGObject` (`gi`) and standard plugins (`gst-plugins-base`, `gst-plugins-good`, `gst-plugins-ugly` / `gst-plugins-bad` as needed for codecs)
+- Python packages: `rich`, `numpy`, `pillow`
+- Optional Python packages: `setproctitle`, `mutagen`, `rapidfuzz`
+
+On Debian/Ubuntu:
+
+```bash
+sudo apt install python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly
+pip install rich numpy pillow
+```
+
+## Installation
+
+### Local install (`~/.local`)
+
+```bash
+git clone https://github.com/PirAhmedShah/mp3play.git
+cd mp3play
+./install.sh
+```
+
+To install into a custom prefix or uninstall:
+
+```bash
+PREFIX=/usr/local ./install.sh
+./install.sh --uninstall
+```
+
+### Pip install
+
+```bash
+pip install .
+```
+
+You can also run `./bin/mp3play` directly from the repository without installing.
+
+## Usage
+
+```bash
+mp3play ~/Music
+mp3play -r -s ~/Music                          # recursive, shuffled
+mp3play -r -l --theme nord --eq rock ~/Music   # repeat, theme, EQ preset
+mp3play --compact ~/Music                      # classic inline HUD
+mp3play --resume                               # restore last session
+mp3play --list -s ~/Music                      # print play order and exit
+mp3play --info ~/Music/*.mp3                   # inspect tags and audio specs
+mp3play --export mix.m3u8 -r ~/Music           # export playlist
+mp3play --themes                               # list built-in themes
+mp3play --presets                              # list EQ presets
+```
+
+### Common CLI Flags
+
+| Flag | Description |
+| --- | --- |
+| `-s`, `--shuffle` | Shuffle play order |
+| `-r`, `--recursive` | Scan subdirectories |
+| `-l`, `--repeat` | Repeat playlist |
+| `--repeat-one`, `--repeat-mode {off,all,one}` | Set repeat behavior |
+| `-v`, `--volume <num>` | Initial volume (`0.0` to `2.0`, values `> 2` read as `%`) |
+| `--speed <num>` | Initial playback speed (`0.25` to `4.0`) |
+| `--eq <preset\|off>` | Set 10-band EQ preset |
+| `--no-rg` | Disable ReplayGain |
+| `--theme <name>` | Set color theme (`catppuccin`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `monokai`, `minimal`) |
+| `--dashboard` / `--compact` | Choose full TUI dashboard or inline HUD |
+| `--viz {bars,mirror,peaks,wave,off}`, `--no-viz` | Set or disable spectrum visualizer |
+| `--no-art` | Disable album cover art |
+| `--no-mpris` | Disable MPRIS2 D-Bus service |
+| `--sort <key>` `[--desc]` | Sort tracks (`name`, `title`, `artist`, `album`, `duration`, `track`, `year`, `path`, `modified`, `random`) |
+| `--filter <query>` | Filter initial playlist |
+| `--timer <spec>` | Sleep timer (e.g. `30m`, `3t`, `15m quit`) |
+| `--resume` | Resume last saved session and position |
+| `-n`, `--list` | Print playlist order and exit |
+| `--info` | Print metadata table and exit |
+| `--export <file>` | Export `.m3u8` or `.pls` and exit |
+
+## Controls
+
+### NORMAL Mode (command prompt)
+
+Type a command and press `Enter`. Press `Tab` to autocomplete, `Up`/`Down` for history, and `Esc` to clear the line. On an empty prompt, press `m` for `MENU` mode or `?` for help.
+
+- Seeking: `goto 12:30`, `12:30`, `1:02:03`, `90`, `45m`, `+30`, `-15`, `+1:00`, `50%`
+- Playback: `next [n]`, `prev [n]`, `t <n|+n|-n>`, `pause`, `play`, `vol <num|mute|max>`, `mute`, `speed <rate>`, `balance <val>`, `rg [on|off]`
+- Looping & Queue: `ab [a|b|clear]`, `queue <n>`, `qlist`, `qclear`, `shuffle [on|off]`, `repeat [off|all|one]`
+- Library: `/<text>` (search), `list`, `status`, `meta`, `sort <key> [desc]`, `filter <query>`, `add [-r] <path>`, `rm [n]`, `dedupe`, `fav`, `bm [name|load|del|list]`, `export <file>`
+- Interface & Timer: `theme <name|next|list>`, `view <compact|dashboard|toggle>`, `viz <style|next>`, `art [on|off]`, `eq [preset|set <band> <dB>|on|off|reset]`, `timer <30m|3t|off>`, `help`, `q`
+
+### MENU Mode (`m` from empty prompt; `Esc` or `m` to return)
+
+| Key | Action |
+| --- | --- |
+| `Space`, `k` | Pause / resume |
+| `n`, `Right` / `p`, `Left` | Next / previous track |
+| `,`, `.` / `<`, `>` | Seek -/+ 5s or -/+ 30s |
+| `+`, `Up` / `-`, `Down` | Volume +/- 5% |
+| `M` | Mute toggle |
+| `[`, `]` / `\` | Speed -/+ 0.1x / reset `1.0x` |
+| `s` / `l` | Shuffle / cycle repeat |
+| `a` | Cycle A-B loop (set A, set B, clear) |
+| `f` | Toggle favorite |
+| `v` / `z` / `t` | Switch view / visualizer / theme |
+| `e` / `b` / `/` | Open EQ / playlist browser / live search |
+| `i` / `r` / `?` | Track metadata / ReplayGain / help |
+| `q` | Quit |
+
+## Configuration & Data
+
+Files follow XDG directories:
+
+- Config: `~/.config/mp3play/config.json` (or `config.toml`)
+- Session, favorites, bookmarks, history: `~/.local/state/mp3play/`
+- Metadata and cover art cache: `~/.cache/mp3play/metadata.sqlite3`
+
+## Tests
+
+```bash
+PYTHONPATH=lib:. python3 -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

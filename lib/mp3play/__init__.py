@@ -1,0 +1,60 @@
+"""mp3play - high-performance modal terminal audio player."""
+
+from __future__ import annotations
+
+from .models import (
+    BUILTIN_EQ_PRESETS,
+    DEFAULT_SUPPORTED_EXTS,
+    EQ_BAND_COUNT,
+    EQ_BAND_FREQS,
+    EQ_BAND_LABELS,
+    EQ_MAX_DB,
+    EQ_MIN_DB,
+    AppConfig,
+    AudioSettings,
+    Bookmark,
+    EqPreset,
+    LoopPoints,
+    PlaybackStatus,
+    PlayerMode,
+    PlayerSnapshot,
+    RepeatMode,
+    SleepTimerState,
+    SortKey,
+    StatusMessage,
+    Track,
+    TrackMetadata,
+    ViewMode,
+    VisualizerStyle,
+)
+
+__version__ = "2.0.0"
+__app_name__ = "mp3play"
+
+__all__ = [
+    "__version__",
+    "__app_name__",
+    "EQ_BAND_COUNT",
+    "EQ_BAND_FREQS",
+    "EQ_BAND_LABELS",
+    "EQ_MIN_DB",
+    "EQ_MAX_DB",
+    "DEFAULT_SUPPORTED_EXTS",
+    "RepeatMode",
+    "PlayerMode",
+    "ViewMode",
+    "VisualizerStyle",
+    "PlaybackStatus",
+    "SortKey",
+    "TrackMetadata",
+    "Track",
+    "LoopPoints",
+    "Bookmark",
+    "EqPreset",
+    "BUILTIN_EQ_PRESETS",
+    "AudioSettings",
+    "SleepTimerState",
+    "StatusMessage",
+    "AppConfig",
+    "PlayerSnapshot",
+]
