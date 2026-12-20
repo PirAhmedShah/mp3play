@@ -14,6 +14,7 @@ A modal terminal audio player for Linux built on GStreamer. Point it at a folder
 - Vim-style modal input (`NORMAL`, `MENU`, `SEARCH`, `PLAYLIST`, `EQ`, `HELP`) with command history, tab completion, and fuzzy search.
 - Playlist tools: Up-Next queue, smart shuffle, `off`/`all`/`one` repeat, live sort and filter, favorites, named bookmarks, sleep timer (by time or track count), and `.m3u`/`.m3u8`/`.pls` import/export.
 - Fast metadata reader (binary ID3v2/FLAC/OGG parsers + async `GstPbutils.Discoverer`) backed by a local SQLite cache.
+- **Spotify track/playlist import**: paste a link on the CLI or press `S` in MENU mode, reuse matching songs already in `~/Music/`, download only missing tracks via `yt-dlp`, and play them in provider order.
 - Session persistence (`--resume`) and MPRIS2 D-Bus integration (`playerctl` and desktop media keys).
 
 ## Screenshots
@@ -36,13 +37,17 @@ A modal terminal audio player for Linux built on GStreamer. Point it at a folder
 - GStreamer 1.0 with `PyGObject` (`gi`) and standard plugins (`gst-plugins-base`, `gst-plugins-good`, `gst-plugins-ugly` / `gst-plugins-bad` as needed for codecs)
 - Python packages: `rich`, `numpy`, `pillow`
 - Optional Python packages: `setproctitle`, `mutagen`, `rapidfuzz`
+- For Spotify link imports: `ffmpeg` plus `yt-dlp` (`pip install 'mp3play[download]'` or `pip install yt-dlp`)
+- Optional for reliable full Spotify playlist metadata: free Spotify Web API credentials in `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` (without them a public embed fallback is used)
 
 On Debian/Ubuntu:
 
 ```bash
 sudo apt install python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
-  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
+  ffmpeg
 pip install rich numpy pillow
+pip install yt-dlp   # required for Spotify/YouTube downloads
 ```
 
 ## Installation
@@ -83,6 +88,11 @@ mp3play --info ~/Music/*.mp3                   # inspect tags and audio specs
 mp3play --export mix.m3u8 -r ~/Music           # export playlist
 mp3play --themes                               # list built-in themes
 mp3play --presets                              # list EQ presets
+
+# Spotify track/playlist import (reuses ~/Music matches, downloads missing only)
+mp3play "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+mp3play "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+mp3play --music-dir ~/Music --no-download "https://open.spotify.com/playlist/..."
 ```
 
 ### Common CLI Flags
@@ -109,6 +119,8 @@ mp3play --presets                              # list EQ presets
 | `-n`, `--list` | Print playlist order and exit |
 | `--info` | Print metadata table and exit |
 | `--export <file>` | Export `.m3u8` or `.pls` and exit |
+| `--music-dir <dir>` | Local library directory for Spotify imports (default `~/Music`) |
+| `--no-download` | Resolve Spotify links against existing `--music-dir` files only |
 
 ## Controls
 
@@ -138,7 +150,60 @@ Type a command and press `Enter`. Press `Tab` to autocomplete, `Up`/`Down` for h
 | `v` / `z` / `t` | Switch view / visualizer / theme |
 | `e` / `b` / `/` | Open EQ / playlist browser / live search |
 | `i` / `r` / `?` | Track metadata / ReplayGain / help |
+| `S` | Import a Spotify track/playlist link (then `r` replace or `a` add) |
 | `q` | Quit |
+
+## Spotify Link Import & Downloads
+
+Point `mp3play` at a Spotify **track** or **playlist** URL (or `spotify:track:` / `spotify:playlist:` URI):
+
+1. Spotify metadata is resolved in order using the official Web API when credentials are configured, or the public embed endpoint as a zero-config fallback.
+2. `~/Music/` is scanned **non-recursively** (direct files only) and indexed by a loose canonical song key.
+3. Each requested track is matched against that index by hash; matching local files are reused, including repeated playlist entries.
+4. Only unavailable tracks are downloaded via `yt-dlp` (YouTube search first, SoundCloud fallback), converted/tagged with `ffmpeg`, and written flat into `~/Music/` as `<Artist> - <Title>.<ext>` with atomic temp-file moves.
+5. The playlist is played in the exact order supplied by Spotify.
+
+### Song matching / hashing
+
+To avoid fetching the same recording twice across spelling/metadata differences, keys are computed from normalized `title + primary artist`:
+
+- Unicode NFKD + casefold, accents/punctuation removed, whitespace collapsed.
+- Safe noise removed from titles: `Official Video/Audio`, `Lyrics`, `Remastered`/year suffixes, `Radio Edit`, `feat.` / `ft.` credits.
+- Meaningful version markers remain distinct: `live`, `acoustic`, `unplugged`, `remix`, `instrumental`, `demo`, `sped up`, `slowed`, etc.
+- Key format: `mp3play:v1:<sha256(canonical_title + 0x1f + canonical_primary_artist)>`.
+- If audio tags are missing, `Artist - Title` is parsed from the filename.
+- The non-recursive index is cached in `~/.cache/mp3play/library.sqlite3` keyed by path + mtime + size.
+
+### MENU-mode paste import
+
+Press `m` for MENU mode, then **`S`** to open the Spotify import prompt. Paste any Spotify track/playlist link and press `Enter`:
+
+- Resolution, library matching, and downloads run in a background thread with progress in the status/footer.
+- When ready, choose **`r`** to replace the active playlist (in Spotify order, starting track 1), **`a`** to append to the current playlist, or **`Esc`** to cancel.
+- Existing playback continues uninterrupted when adding to a non-empty playlist.
+
+### Spotify credentials (optional)
+
+Create a free app at <https://developer.spotify.com/dashboard> and set:
+
+```bash
+export SPOTIFY_CLIENT_ID=your_client_id
+export SPOTIFY_CLIENT_SECRET=your_client_secret
+```
+
+Or put them in `~/.config/mp3play/config.json`:
+
+```json
+{
+  "music_dir": "~/Music",
+  "download_format": "mp3",
+  "download_quality": "320",
+  "spotify_client_id": "",
+  "spotify_client_secret": ""
+}
+```
+
+See [docs/spotify-import.md](docs/spotify-import.md) for details and troubleshooting.
 
 ## Configuration & Data
 
@@ -147,6 +212,7 @@ Files follow XDG directories:
 - Config: `~/.config/mp3play/config.json` (or `config.toml`)
 - Session, favorites, bookmarks, history: `~/.local/state/mp3play/`
 - Metadata and cover art cache: `~/.cache/mp3play/metadata.sqlite3`
+- Non-recursive Spotify downloader library index: `~/.cache/mp3play/library.sqlite3`
 
 ## Tests
 
