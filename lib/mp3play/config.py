@@ -144,6 +144,14 @@ def _coerce_eq_bands(val: Any) -> list[float]:
     return out
 
 
+def _coerce_str(val: Any, default: str) -> str:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped:
+            return stripped
+    return default
+
+
 def _coerce_exts(val: Any) -> tuple[str, ...]:
     if not isinstance(val, Sequence) or isinstance(val, (str, bytes)):
         return DEFAULT_SUPPORTED_EXTS
@@ -161,6 +169,25 @@ def _coerce_exts(val: Any) -> tuple[str, ...]:
             seen.add(ext)
             cleaned.append(ext)
     return tuple(cleaned) if cleaned else DEFAULT_SUPPORTED_EXTS
+
+
+_DOWNLOAD_FORMATS = ("mp3", "m4a", "opus", "flac")
+
+
+def _coerce_download_format(val: Any, default: str) -> str:
+    if isinstance(val, str):
+        clean = val.strip().lstrip(".").lower()
+        if clean in _DOWNLOAD_FORMATS:
+            return clean
+    return default
+
+
+def _coerce_download_quality(val: Any, default: str) -> str:
+    if isinstance(val, (str, int)) and not isinstance(val, bool):
+        clean = str(val).strip().upper().rstrip("K")
+        if clean in ("128", "192", "256", "320", "0"):
+            return clean
+    return default
 
 
 class XdgPaths:
@@ -285,6 +312,11 @@ class ConfigManager:
                 2,
             ),
             supported_exts=_coerce_exts(raw.get("supported_exts")),
+            music_dir=_coerce_str(raw.get("music_dir"), defaults.music_dir),
+            download_format=_coerce_download_format(raw.get("download_format"), defaults.download_format),
+            download_quality=_coerce_download_quality(raw.get("download_quality"), defaults.download_quality),
+            spotify_client_id=_coerce_str(raw.get("spotify_client_id"), ""),
+            spotify_client_secret=_coerce_str(raw.get("spotify_client_secret"), ""),
         )
 
     @staticmethod
@@ -306,6 +338,11 @@ class ConfigManager:
                 "seek_step_secs": config.seek_step_secs,
                 "big_seek_secs": config.big_seek_secs,
                 "supported_exts": list(config.supported_exts),
+                "music_dir": config.music_dir,
+                "download_format": config.download_format,
+                "download_quality": config.download_quality,
+                "spotify_client_id": config.spotify_client_id,
+                "spotify_client_secret": config.spotify_client_secret,
             }
         )
         return {
@@ -324,6 +361,11 @@ class ConfigManager:
             "seek_step_secs": clean.seek_step_secs,
             "big_seek_secs": clean.big_seek_secs,
             "supported_exts": list(clean.supported_exts),
+            "music_dir": clean.music_dir,
+            "download_format": clean.download_format,
+            "download_quality": clean.download_quality,
+            "spotify_client_id": clean.spotify_client_id,
+            "spotify_client_secret": clean.spotify_client_secret,
         }
 
     def load(self) -> AppConfig:

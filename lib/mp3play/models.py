@@ -138,6 +138,7 @@ class PlayerMode(Enum):
     PLAYLIST = "playlist"
     HELP = "help"
     EQ = "eq"
+    SPOTIFY = "spotify"
 
 
 class ViewMode(Enum):
@@ -538,6 +539,11 @@ class AppConfig:
     seek_step_secs: float = 5.0
     big_seek_secs: float = 30.0
     supported_exts: tuple[str, ...] = DEFAULT_SUPPORTED_EXTS
+    music_dir: str = "~/Music"
+    download_format: str = "mp3"
+    download_quality: str = "320"
+    spotify_client_id: str = ""
+    spotify_client_secret: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -576,3 +582,4 @@ class PlayerSnapshot:
     theme_name: str = "catppuccin"
     show_art: bool = True
     eq_selected_band: int = 0
+    spotify_phase: str = "input"
