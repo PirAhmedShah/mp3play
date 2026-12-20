@@ -8,10 +8,11 @@ under a single GLib MainLoop.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import os
 import signal
 import sys
+import threading
 import time
 from typing import Any, TextIO
 
@@ -67,6 +68,12 @@ from .models import (
 from .parsers import GST_SECOND, format_time
 from .playlist import Playlist, export_m3u8, export_pls
 from .spectrum import SpectrumAnalyzer
+from .spotify import parse_spotify_url
+from .spotify_import import (
+    ImportResult,
+    SpotifyImportCancelled,
+    build_importer,
+)
 from .themes import ColorCapability, THEMES, list_themes
 from .timer import SleepTimer
 from .ui import TerminalRenderer
@@ -120,6 +127,7 @@ class MP3PlayApp:
         start_paused: bool = False,
         discover_async: bool = True,
         save_session_on_exit: bool = True,
+        spotify_import_fn: Callable[..., ImportResult] | None = None,
     ) -> None:
         self.xdg_paths: XdgPaths = xdg_paths if xdg_paths is not None else XdgPaths()
         self.config_manager = ConfigManager(self.xdg_paths)
@@ -184,6 +192,13 @@ class MP3PlayApp:
         self._discover_async_enabled: bool = bool(discover_async)
         self._initial_position_ns: int = max(0, int(initial_position_ns))
         self._start_paused: bool = bool(start_paused)
+        self._spotify_import_fn = spotify_import_fn
+        self._spotify_phase: str = "input"
+        self._spotify_import_result: ImportResult | None = None
+        self._spotify_cancel_event = threading.Event()
+        self._spotify_import_thread: threading.Thread | None = None
+        self._spotify_progress_text: str = ""
+        self._spotify_lock = threading.RLock()
 
         # Build AudioSettings
         init_vol = self.config.volume if volume is None else float(volume)
@@ -1144,6 +1159,230 @@ class MP3PlayApp:
         self.say(f"album art {'on' if self._show_art else 'off'}", "ok")
 
     # ------------------------------------------------------------------
+    # Spotify MENU import flow (URL -> background fetch -> add/replace)
+    # ------------------------------------------------------------------
+
+    @property
+    def spotify_import_phase(self) -> str:
+        with self._spotify_lock:
+            return self._spotify_phase
+
+    def _set_spotify_status(self, text: str, level: str = "info") -> None:
+        self._message = StatusMessage(
+            text=str(text),
+            level=level,
+            until=time.monotonic() + 3600.0,
+        )
+
+    def open_spotify_import(self) -> None:
+        with self._spotify_lock:
+            thread_busy = (
+                self._spotify_import_thread is not None
+                and self._spotify_import_thread.is_alive()
+            )
+            if not thread_busy:
+                self._spotify_phase = "input"
+                self._spotify_import_result = None
+                self._spotify_cancel_event = threading.Event()
+                self._spotify_progress_text = ""
+        if thread_busy:
+            self._set_spotify_status("Spotify import already in progress…", "info")
+        else:
+            self._set_spotify_status(
+                "Paste a Spotify track or playlist link, then press Enter · Esc cancel",
+                "info",
+            )
+
+    def start_spotify_import(self, url: str) -> bool:
+        if parse_spotify_url(url) is None:
+            self.say("not a valid Spotify track or playlist link", "err")
+            return False
+        with self._spotify_lock:
+            if (
+                self._spotify_import_thread is not None
+                and self._spotify_import_thread.is_alive()
+            ):
+                self.say("Spotify import already in progress", "warn")
+                return False
+            cancel_event = threading.Event()
+            self._spotify_cancel_event = cancel_event
+            self._spotify_phase = "working"
+            self._spotify_import_result = None
+            self._spotify_progress_text = "Starting Spotify import…"
+            thread = threading.Thread(
+                target=self._spotify_import_worker,
+                args=(url, cancel_event),
+                name="mp3play-spotify-import",
+                daemon=True,
+            )
+            self._spotify_import_thread = thread
+        self._set_spotify_status("Starting Spotify import…", "info")
+        thread.start()
+        self._render_if_tty(force=True)
+        return True
+
+    def _spotify_worker_progress(self, msg: str) -> None:
+        with self._spotify_lock:
+            self._spotify_progress_text = str(msg)
+        if not self._closed:
+            GLib.idle_add(self._on_spotify_import_progress, str(msg))
+
+    def _on_spotify_import_progress(self, msg: str) -> bool:
+        if self._closed:
+            return False
+        if self.spotify_import_phase != "working":
+            return False
+        self._set_spotify_status(msg, "info")
+        self._render_if_tty()
+        return False
+
+    def _spotify_import_worker(self, url: str, cancel_event: threading.Event) -> None:
+        result: ImportResult | None = None
+        error: str | None = None
+        cancelled = False
+        try:
+            if self._spotify_import_fn is not None:
+                result = self._spotify_import_fn(
+                    url,
+                    progress_cb=self._spotify_worker_progress,
+                    cancel_cb=cancel_event.is_set,
+                )
+            else:
+                importer = build_importer(
+                    self.config,
+                    xdg_cache_dir=self.xdg_paths.cache_dir,
+                    download_missing=True,
+                    supported_exts=self.config.supported_exts,
+                )
+                result = importer.import_url(
+                    url,
+                    progress_cb=self._spotify_worker_progress,
+                    cancel_cb=cancel_event.is_set,
+                )
+        except SpotifyImportCancelled:
+            cancelled = True
+        except Exception as exc:
+            error = str(exc) or exc.__class__.__name__
+        if cancel_event.is_set():
+            cancelled = True
+        if not self._closed:
+            GLib.idle_add(
+                self._on_spotify_import_finished,
+                result,
+                error,
+                cancelled,
+                cancel_event,
+            )
+
+    def _on_spotify_import_finished(
+        self,
+        result: ImportResult | None,
+        error: str | None,
+        cancelled: bool,
+        cancel_event: threading.Event,
+    ) -> bool:
+        if self._closed:
+            return False
+        with self._spotify_lock:
+            self._spotify_import_thread = None
+            if cancel_event.is_set() or cancelled:
+                self._spotify_phase = "input"
+                self._spotify_import_result = None
+                self.say("Spotify import cancelled", "info")
+                self._render_if_tty(force=True)
+                return False
+            if error:
+                self._spotify_phase = "input"
+                self._spotify_import_result = None
+                self.say(f"Spotify import failed: {error}", "err")
+                self._render_if_tty(force=True)
+                return False
+            if result is None or not result.paths:
+                self._spotify_phase = "input"
+                self._spotify_import_result = None
+                skipped = len(result.failures) if result is not None else 0
+                missing = len(result.missing) if result is not None else 0
+                detail = f" ({skipped} failed, {missing} missing)" if (skipped or missing) else ""
+                self.say(f"no playable tracks resolved from Spotify{detail}", "err")
+                self._render_if_tty(force=True)
+                return False
+            self._spotify_import_result = result
+            self._spotify_phase = "choice"
+
+        skipped = len(result.failures) + len(result.missing)
+        extra = f" · {skipped} skipped" if skipped else ""
+        self._set_spotify_status(
+            f"Spotify ready: {len(result.paths)} track(s) "
+            f"({result.downloaded} downloaded, {result.existing} existing){extra} — "
+            "[r] replace playlist · [a] add to current · Esc cancel",
+            "ok",
+        )
+        self._render_if_tty(force=True)
+        return False
+
+    def cancel_spotify_import(self) -> None:
+        with self._spotify_lock:
+            self._spotify_cancel_event.set()
+            self._spotify_phase = "input"
+            self._spotify_import_result = None
+        self._message = StatusMessage()
+        self._render_if_tty(force=True)
+
+    def _hydrate_imported_tracks(self, paths: Sequence[str]) -> list[Track]:
+        tracks: list[Track] = []
+        for raw_path in paths:
+            abs_path = os.path.abspath(os.path.expanduser(raw_path))
+            tr = Track(path=abs_path)
+            if abs_path in self._favorites or tr.path in self._favorites:
+                tr.favorite = True
+            tr.play_count = self._play_counts.get(
+                abs_path, self._play_counts.get(tr.path, tr.play_count)
+            )
+            tracks.append(tr)
+        if tracks:
+            try:
+                self.metadata_manager.discover_sync(tracks, allow_gstreamer=True)
+            except Exception:
+                pass
+        return tracks
+
+    def apply_spotify_import(self, choice: str) -> None:
+        """Apply a resolved Spotify import as ``"replace"`` or ``"add"``."""
+        with self._spotify_lock:
+            result = self._spotify_import_result
+            self._spotify_import_result = None
+            self._spotify_phase = "input"
+        if result is None or not result.paths:
+            self.say("no resolved Spotify tracks to apply", "err")
+            return
+
+        tracks = self._hydrate_imported_tracks(result.paths)
+        mode = "replace" if str(choice).strip().lower().startswith("r") else "add"
+        if mode == "replace":
+            self.playlist.replace_tracks(tracks)
+            self.input_handler.playlist_cursor = 0
+            self._search_matches = []
+            self.audio_engine.loop.clear()
+            if self._running:
+                self._start_current_track()
+            self.say(
+                f"Replaced playlist with {len(tracks)} Spotify track(s)",
+                "ok",
+            )
+        else:
+            was_empty = self.playlist.is_empty
+            self.playlist.add_tracks(tracks)
+            if was_empty and self._running:
+                self._start_current_track()
+            self.say(
+                f"Added {len(tracks)} Spotify track(s) to current playlist",
+                "ok",
+            )
+        self._sync_mpris()
+        self._sync_process_title()
+        self._render_if_tty(force=True)
+
+    # ------------------------------------------------------------------
     # Live search & modal sync hooks (CommandContext)
     # ------------------------------------------------------------------
 
@@ -1160,7 +1399,13 @@ class MP3PlayApp:
         return list(self._search_matches)
 
     def on_mode_change(self, mode: PlayerMode) -> None:
-        if mode in (PlayerMode.PLAYLIST, PlayerMode.SEARCH, PlayerMode.EQ, PlayerMode.HELP):
+        if mode in (
+            PlayerMode.PLAYLIST,
+            PlayerMode.SEARCH,
+            PlayerMode.EQ,
+            PlayerMode.HELP,
+            PlayerMode.SPOTIFY,
+        ):
             if self.is_tty and self._view_mode != ViewMode.DASHBOARD:
                 # Modal panels need dashboard view to display cleanly
                 self._view_mode = ViewMode.DASHBOARD
@@ -1256,6 +1501,7 @@ class MP3PlayApp:
             theme_name=self._theme_name,
             show_art=self._show_art,
             eq_selected_band=self.input_handler.eq_selected_band,
+            spotify_phase=self._spotify_phase,
         )
 
     def _render_if_tty(self, *, force: bool = False) -> None:
@@ -1414,6 +1660,7 @@ class MP3PlayApp:
             return
         self._closed = True
         self._running = False
+        self._spotify_cancel_event.set()
 
         if self._save_session_on_exit:
             self.save_session()

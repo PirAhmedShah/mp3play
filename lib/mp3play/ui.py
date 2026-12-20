@@ -864,6 +864,27 @@ class TerminalRenderer:
             )
             return f"{pill}  {inp}  {mcount}"
 
+        if snapshot.mode == PlayerMode.SPOTIFY:
+            if snapshot.spotify_phase == "input":
+                if snapshot.input_buffer:
+                    inp = self._render_input_widget(
+                        snapshot.input_buffer,
+                        snapshot.cursor_pos,
+                        "",
+                        avail,
+                    )
+                    return f"{pill}  {inp}"
+                hint = self._mode_hint_text(PlayerMode.SPOTIFY, compact=True)
+                if avail >= 10:
+                    return f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
+            toast = self._render_status_toast(snapshot.message, now=now)
+            if toast:
+                return f"{pill}  {_fit_cells(toast, avail)}"
+            hint = self._mode_hint_text(PlayerMode.SPOTIFY, compact=True)
+            if avail >= 10:
+                return f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
+            return pill
+
         toast = self._render_status_toast(snapshot.message, now=now)
         if toast:
             return f"{pill}  {_fit_cells(toast, avail)}"
@@ -903,6 +924,7 @@ class TerminalRenderer:
                 PlayerMode.SEARCH,
                 PlayerMode.EQ,
                 PlayerMode.HELP,
+                PlayerMode.SPOTIFY,
             ):
                 middle = self._dash_modal_middle(snapshot, w, rem)
             else:
@@ -1015,6 +1037,8 @@ class TerminalRenderer:
             lines.extend(self._dash_eq_panel(snapshot, width, ctx_h))
         elif snapshot.mode == PlayerMode.HELP:
             lines.extend(self._dash_help_panel(width, ctx_h))
+        elif snapshot.mode == PlayerMode.SPOTIFY:
+            lines.extend(self._dash_spotify_panel(snapshot, width, ctx_h))
 
         if len(lines) < avail_h:
             lines.extend([""] * (avail_h - len(lines)))
@@ -1613,6 +1637,7 @@ class TerminalRenderer:
                 ("space,k  n/p  +/-  M", "Pause, track, vol, mute"),
                 (", . < >  [ ] \\  a  f", "Seek, speed, A-B, fav"),
                 ("v  z  t  e  b  /  i  r", "View, viz, theme, panels"),
+                ("S", "Import Spotify link (add/replace)"),
             ]),
         ]
 
@@ -1659,6 +1684,82 @@ class TerminalRenderer:
             title_fg="info",
         )
 
+    def _dash_spotify_panel(
+        self, snapshot: PlayerSnapshot, width: int, height: int
+    ) -> list[str]:
+        inner_h = max(1, height - 2)
+        inner_w = max(8, width - 4)
+        phase = snapshot.spotify_phase or "input"
+        rows: list[str] = []
+
+        if phase == "input":
+            inp = self._render_input_widget(
+                snapshot.input_buffer,
+                snapshot.cursor_pos,
+                "",
+                inner_w,
+            )
+            rows.append(" " + inp)
+            if inner_h >= 2:
+                rows.append(
+                    " "
+                    + self.style.paint(
+                        "Paste a Spotify track or playlist link and press Enter",
+                        fg="muted",
+                    )
+                )
+            if inner_h >= 3:
+                rows.append(
+                    " "
+                    + self.style.paint(
+                        "Existing ~/Music matches are reused; only missing songs are downloaded",
+                        fg="text_dim",
+                    )
+                )
+            if inner_h >= 4:
+                rows.append(" " + self.style.paint("Esc cancel", fg="muted"))
+        else:
+            msg = snapshot.message.text if snapshot.message.is_visible() else ""
+            if phase == "working":
+                title = "Importing from Spotify…"
+                if not msg:
+                    msg = "Resolving link and checking ~/Music…"
+                rows.append(" " + self.style.paint(msg, fg="info", bold=True))
+                if inner_h >= 3:
+                    rows.append(
+                        " "
+                        + self.style.paint(
+                            "Downloads run in the background; Esc cancels the import",
+                            fg="muted",
+                        )
+                    )
+            else:
+                title = "Spotify Import Ready"
+                rows.append(" " + self.style.paint(msg or "Choose an action", fg="success", bold=True))
+                if inner_h >= 2:
+                    rows.append(
+                        " "
+                        + self.style.paint("r replace playlist", fg="accent", bold=True)
+                        + "   "
+                        + self.style.paint("a add to current playlist", fg="accent", bold=True)
+                        + "   "
+                        + self.style.paint("Esc cancel", fg="muted")
+                    )
+            rows = [_fit_cells(r, inner_w) for r in rows]
+
+        while len(rows) < inner_h:
+            rows.append("")
+        title = "Spotify Import" if phase == "input" else (
+            "Importing from Spotify" if phase == "working" else "Spotify Import Ready"
+        )
+        return self._box(
+            title,
+            rows[:inner_h],
+            width,
+            title_right="Esc cancel" if phase in ("input", "working") else "r / a / Esc",
+            title_fg="accent",
+        )
+
     def _dash_footer(
         self,
         snapshot: PlayerSnapshot,
@@ -1691,6 +1792,27 @@ class TerminalRenderer:
                 f"Live fuzzy search · {len(snapshot.search_matches)} match(es)",
                 fg="secondary",
             )
+        elif snapshot.mode == PlayerMode.SPOTIFY:
+            toast = self._render_status_toast(snapshot.message, now=now)
+            if toast:
+                body = toast
+            elif snapshot.spotify_phase == "input":
+                body = (
+                    self._render_input_widget(
+                        snapshot.input_buffer,
+                        snapshot.cursor_pos,
+                        "",
+                        avail,
+                    )
+                    if snapshot.input_buffer
+                    else self.style.paint(
+                        self._mode_hint_text(PlayerMode.SPOTIFY, compact=True), fg="muted"
+                    )
+                )
+            else:
+                body = self.style.paint(
+                    self._mode_hint_text(PlayerMode.SPOTIFY, compact=True), fg="muted"
+                )
         else:
             toast = self._render_status_toast(snapshot.message, now=now)
             if toast:
@@ -1724,6 +1846,13 @@ class TerminalRenderer:
             return f"Equalizer ({state}) · Preset: {snapshot.audio.eq_preset} · Band {sel} ({EQ_BAND_LABELS[sel]}): {gain:+.1f} dB"
         if mode == PlayerMode.HELP:
             return "Command & keybinding reference"
+        if mode == PlayerMode.SPOTIFY:
+            phase = snapshot.spotify_phase or "input"
+            if phase == "working":
+                return "Importing Spotify link in background…"
+            if phase == "choice":
+                return "Spotify import ready · r replace · a add · Esc cancel"
+            return "Paste a Spotify link and press Enter"
         return self._mode_hint_text(mode, compact=True)
 
     def _mode_hint_text(self, mode: PlayerMode, *, compact: bool = False) -> str:
@@ -1737,6 +1866,8 @@ class TerminalRenderer:
             return "j/k:move  Enter:play  q:queue  f:fav  d:remove  /:search  Esc:back"
         if mode == PlayerMode.EQ:
             return "←/→:band  ↑/↓:±1dB  p:preset  r:flat  space:toggle  Esc:back"
+        if mode == PlayerMode.SPOTIFY:
+            return "paste Spotify link · Enter fetch · r replace · a add · Esc cancel"
         return "Esc / q / ?:close help"
 
     def _styled_key_hints(self, mode: PlayerMode) -> str:
@@ -1789,6 +1920,12 @@ class TerminalRenderer:
             ],
             PlayerMode.HELP: [
                 ("Esc/q/?", "close help"),
+            ],
+            PlayerMode.SPOTIFY: [
+                ("Enter", "fetch link"),
+                ("r", "replace playlist"),
+                ("a", "add to playlist"),
+                ("Esc", "cancel"),
             ],
         }
         parts: list[str] = []

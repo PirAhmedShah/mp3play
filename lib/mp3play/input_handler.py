@@ -8,7 +8,8 @@ Provides:
   SGR 1006 / X10 mouse wheel events.
 - ``InputHandler``: command-line buffer with cursor movement, word editing,
   prefix-filtered history, Tab completion, and modal keymaps for
-  ``NORMAL``, ``MENU``, ``SEARCH``, ``PLAYLIST``, ``EQ``, and ``HELP``.
+  ``NORMAL``, ``MENU``, ``SEARCH``, ``PLAYLIST``, ``EQ``, ``HELP``, and
+  ``SPOTIFY``.
 """
 
 from __future__ import annotations
@@ -523,6 +524,15 @@ class InputHandler:
             self.cursor = 0
             self._hist_prefix = None
             self.hist_idx = len(self.history)
+        elif mode == PlayerMode.SPOTIFY:
+            self.buf = ""
+            self.cursor = 0
+            self._hist_prefix = None
+            self.hist_idx = len(self.history)
+            if ctx is not None:
+                open_hook = getattr(ctx, "open_spotify_import", None)
+                if callable(open_hook):
+                    open_hook()
         elif mode == PlayerMode.SEARCH:
             self.search_query = ""
             self.search_cursor = 0
@@ -567,6 +577,8 @@ class InputHandler:
                 self._handle_eq(ctx, key)
             elif mode == PlayerMode.HELP:
                 self._handle_help(ctx, key)
+            elif mode == PlayerMode.SPOTIFY:
+                self._handle_spotify(ctx, key)
         except ValueError as exc:
             ctx.say(str(exc), "err")
 
@@ -836,6 +848,97 @@ class InputHandler:
             ctx.show_track_info()
         elif key == "r":
             ctx.set_replay_gain(None)
+        elif key == "S":
+            self.set_mode(PlayerMode.SPOTIFY, ctx)
+
+    # ------------------------------------------------------------------
+    # SPOTIFY import mode (URL paste -> add/replace prompt)
+    # ------------------------------------------------------------------
+
+    def _handle_spotify(self, ctx: Any, key: str) -> None:
+        phase_getter = getattr(ctx, "spotify_import_phase", "input")
+        phase = phase_getter() if callable(phase_getter) else str(phase_getter or "input")
+        target_back = (
+            self.prev_mode
+            if self.prev_mode in (PlayerMode.MENU, PlayerMode.NORMAL)
+            else PlayerMode.MENU
+        )
+
+        if phase == "choice":
+            if key in ("r", "R"):
+                ctx.apply_spotify_import("replace")
+                self.set_mode(PlayerMode.NORMAL, ctx)
+            elif key in ("a", "A"):
+                ctx.apply_spotify_import("add")
+                self.set_mode(PlayerMode.NORMAL, ctx)
+            elif key in ("esc", "ctrl-c", "q", "Q"):
+                cancel = getattr(ctx, "cancel_spotify_import", None)
+                if callable(cancel):
+                    cancel()
+                self.set_mode(target_back, ctx)
+            return
+
+        if phase == "working":
+            if key in ("esc", "ctrl-c"):
+                cancel = getattr(ctx, "cancel_spotify_import", None)
+                if callable(cancel):
+                    cancel()
+                self.set_mode(target_back, ctx)
+            return
+
+        # Input phase: line editing for a pasted Spotify URL/URI.
+        if key in ("esc", "ctrl-c"):
+            cancel = getattr(ctx, "cancel_spotify_import", None)
+            if callable(cancel):
+                cancel()
+            self.buf = ""
+            self.cursor = 0
+            self.set_mode(target_back, ctx)
+            return
+        if key in ("enter", "\r", "\n"):
+            url = self.buf.strip()
+            if not url:
+                ctx.say("paste a Spotify track or playlist link", "err")
+                return
+            self.buf = ""
+            self.cursor = 0
+            ok = ctx.start_spotify_import(url)
+            if ok is False:
+                self.buf = url
+                self.cursor = len(url)
+            return
+        if key == "backspace":
+            if self.cursor > 0:
+                self.buf = self.buf[: self.cursor - 1] + self.buf[self.cursor :]
+                self.cursor -= 1
+            return
+        if key in ("delete", "ctrl-d"):
+            if self.cursor < len(self.buf):
+                self.buf = self.buf[: self.cursor] + self.buf[self.cursor + 1 :]
+            return
+        if key in ("left", "ctrl-b"):
+            self.cursor = max(0, self.cursor - 1)
+            return
+        if key in ("right", "ctrl-f"):
+            self.cursor = min(len(self.buf), self.cursor + 1)
+            return
+        if key in ("home", "ctrl-a"):
+            self.cursor = 0
+            return
+        if key in ("end", "ctrl-e"):
+            self.cursor = len(self.buf)
+            return
+        if key == "ctrl-u":
+            self.buf = ""
+            self.cursor = 0
+            return
+        if key in ("ctrl-w", "alt+backspace"):
+            self._delete_prev_word()
+            return
+        if len(key) == 1 and key.isprintable():
+            if len(self.buf) < self.max_input:
+                self.buf = self.buf[: self.cursor] + key + self.buf[self.cursor :]
+                self.cursor += 1
 
     # ------------------------------------------------------------------
     # SEARCH mode (live incremental fuzzy search)

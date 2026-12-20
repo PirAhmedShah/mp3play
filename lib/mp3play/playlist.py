@@ -1126,6 +1126,24 @@ class Playlist:
                     self.order.append(tidx)
             return added
 
+    def replace_tracks(self, new_tracks: Sequence[Track]) -> list[Track]:
+        """Replace the entire playlist with ``new_tracks`` in the given order.
+
+        Clears filter/queue/history and disables shuffle so provider playlist
+        order is preserved from the first track.
+        """
+        with self._lock:
+            self.tracks = list(new_tracks)
+            self.order = list(range(len(self.tracks)))
+            self.unfiltered_order = None
+            self.filter_query = ""
+            self.queue = deque()
+            self._override_track_idx = None
+            self.pos = 0
+            self.history_stack.clear()
+            self.shuffle = False
+            return list(self.tracks)
+
     def add_paths(
         self,
         paths: Sequence[str | os.PathLike[str]] | str | os.PathLike[str],

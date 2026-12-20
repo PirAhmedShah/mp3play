@@ -22,6 +22,8 @@ from .models import (
 )
 from .parsers import parse_duration_spec
 from .playlist import Playlist, collect_paths, export_m3u8, export_pls
+from .spotify import is_spotify_url
+from .spotify_import import build_importer
 from .themes import THEMES, list_themes
 from .ui import TerminalRenderer
 
@@ -87,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "paths",
         nargs="*",
-        help="audio files, directories, or .m3u/.m3u8/.pls playlists",
+        help="audio files, directories, .m3u/.m3u8/.pls playlists, or Spotify track/playlist links",
     )
 
     # Classic flags (100% backward compatible)
@@ -198,6 +200,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="list available 10-band EQ presets and exit",
     )
+    # Spotify importing / downloads
+    ap.add_argument(
+        "--music-dir",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help="local library directory for Spotify imports (default: ~/Music or config music_dir)",
+    )
+    ap.add_argument(
+        "--no-download",
+        action="store_true",
+        help="resolve Spotify links using only existing files in --music-dir; do not download",
+    )
     ap.add_argument(
         "--version",
         action="store_true",
@@ -235,6 +250,72 @@ def _print_presets(out: TextIO) -> None:
     for name, preset in BUILTIN_EQ_PRESETS.items():
         gains = " ".join(f"{g:+4.1f}" for g in preset.bands)
         print(f"  {name:<12} [{gains}] dB", file=out)
+
+
+def _collect_with_spotify(
+    raw_paths: Sequence[str | os.PathLike[str]],
+    *,
+    recursive: bool,
+    exts: Sequence[str],
+    config: Any,
+    xdg_paths: XdgPaths,
+    music_dir: str | None,
+    download_missing: bool,
+    warn_cb: Any,
+    progress_cb: Any,
+) -> list[str]:
+    """Collect local paths while expanding Spotify links in argument order."""
+    if not any(is_spotify_url(os.fspath(p)) for p in raw_paths):
+        return collect_paths(
+            raw_paths,
+            recursive=recursive,
+            exts=exts,
+            warn_cb=warn_cb,
+        )
+
+    importer: Any = None
+    collected: list[str] = []
+    local_seen: set[str] = set()
+
+    for raw in raw_paths:
+        raw_s = os.fspath(raw)
+        if is_spotify_url(raw_s):
+            if importer is None:
+                importer = build_importer(
+                    config,
+                    xdg_cache_dir=xdg_paths.cache_dir,
+                    music_dir=music_dir,
+                    download_missing=download_missing,
+                    supported_exts=tuple(exts),
+                )
+            try:
+                result = importer.import_url(raw_s, progress_cb=progress_cb)
+            except Exception as exc:
+                warn_cb(f"mp3play: Spotify import failed: {exc}")
+                continue
+            for tr in result.missing:
+                warn_cb(
+                    f"mp3play: not found in {importer.music_dir}: {tr.artist} - {tr.title}"
+                )
+            for failure in result.failures:
+                warn_cb(
+                    f"mp3play: failed to download {failure.track.artist} - "
+                    f"{failure.track.title}: {failure.reason}"
+                )
+            # Preserve playlist order and repeated entries as-is.
+            collected.extend(result.paths)
+        else:
+            local = collect_paths(
+                [raw_s],
+                recursive=recursive,
+                exts=exts,
+                warn_cb=warn_cb,
+            )
+            for path in local:
+                if path not in local_seen:
+                    local_seen.add(path)
+                    collected.append(path)
+    return collected
 
 
 def main(
@@ -334,11 +415,16 @@ def main(
         if not args.paths:
             print("mp3play: error: the following arguments are required: paths (or pass --resume)", file=err)
             return 2
-        collected_paths = collect_paths(
+        collected_paths = _collect_with_spotify(
             args.paths,
             recursive=args.recursive,
             exts=config.supported_exts,
+            config=config,
+            xdg_paths=paths_obj,
+            music_dir=args.music_dir,
+            download_missing=not bool(args.no_download),
             warn_cb=lambda msg: print(msg, file=err),
+            progress_cb=lambda msg: print(f"mp3play: {msg}", file=err, flush=True),
         )
         if not collected_paths:
             print("mp3play: no audio files found", file=err)
