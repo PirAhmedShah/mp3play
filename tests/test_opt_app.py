@@ -580,6 +580,142 @@ class TestCommandsAndInputOptimizations(unittest.TestCase):
         self.assertIn("pause", calls)
         self.assertIn("next", calls)
 
+    def test_auth_commands_persist_redact_and_cli_flags(self) -> None:
+        from mp3play.cli import main as cli_main
+        from mp3play.config import ConfigManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xdg = XdgPaths(root / "xdg")
+            cookie_file = root / "youtube-cookies.txt"
+            cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            track_path = root / "song.mp3"
+            track_path.write_bytes(b"")
+
+            stream = io.StringIO()
+            app = MP3PlayApp(
+                [Track(path=str(track_path))],
+                xdg_paths=xdg,
+                audio_sink="fakesink",
+                is_tty=False,
+                stream=stream,
+                discover_async=False,
+                save_session_on_exit=False,
+            )
+            try:
+                reg = app.registry
+                # Tab completions for auth and spotify auth
+                _, auth_subs = reg.complete(app, "auth ")
+                self.assertIn("status", auth_subs)
+                self.assertIn("browser", auth_subs)
+                self.assertIn("cookies", auth_subs)
+                self.assertIn("spotify", auth_subs)
+                self.assertIn("clear", auth_subs)
+                _, browsers = reg.complete(app, "auth browser f")
+                self.assertEqual(browsers, ["firefox"])
+                _, sp_auth_subs = reg.complete(app, "spotify auth b")
+                self.assertEqual(sp_auth_subs, ["browser"])
+
+                # Status before auth
+                reg.execute(app, "auth status")
+                self.assertIn("unauthenticated", stream.getvalue())
+
+                # Persist YouTube browser cookies & cookie file
+                reg.execute(app, "auth browser firefox:work")
+                reg.execute(app, f"auth cookies {cookie_file}")
+                # Unquoted space in profile name works
+                reg.execute(app, "auth browser firefox:My Work Profile")
+                self.assertEqual(
+                    ConfigManager(xdg).load().ytdlp_cookies_from_browser,
+                    "firefox:My Work Profile",
+                )
+                reg.execute(app, "auth browser firefox:work")
+                # Invalid browser rejected
+                with self.assertRaises(ValueError):
+                    reg.execute(app, "auth browser notabrowser")
+                # Missing cookie file rejected
+                with self.assertRaises(ValueError):
+                    reg.execute(app, f"auth cookies {root / 'nope.txt'}")
+
+                # Persist Spotify credentials via InputHandler and verify secret redaction in history
+                for ch in "auth spotify myclientid1234 supersecret99":
+                    app.input_handler.handle_key(app, ch)
+                app.input_handler.handle_key(app, "enter")
+                self.assertTrue(app.input_handler.history)
+                self.assertNotIn("supersecret99", app.input_handler.history[-1])
+                self.assertIn("***", app.input_handler.history[-1])
+
+                # Reload from disk to verify persistence
+                reloaded = ConfigManager(xdg).load()
+                self.assertEqual(reloaded.ytdlp_cookies_from_browser, "firefox:work")
+                self.assertEqual(reloaded.ytdlp_cookies_file, str(cookie_file))
+                self.assertEqual(reloaded.spotify_client_id, "myclientid1234")
+                self.assertEqual(reloaded.spotify_client_secret, "supersecret99")
+
+                # Status displays configured auth (masked)
+                stream.truncate(0)
+                stream.seek(0)
+                reg.execute(app, "spotify auth")
+                out_txt = stream.getvalue()
+                self.assertIn("browser:firefox:work (config)", out_txt)
+                self.assertIn("Web API (mycl…34, config)", out_txt)
+                self.assertNotIn("supersecret99", out_txt)
+
+                # Clear youtube only, verify spotify stays
+                reg.execute(app, "auth clear youtube")
+                reloaded2 = ConfigManager(xdg).load()
+                self.assertEqual(reloaded2.ytdlp_cookies_from_browser, "")
+                self.assertEqual(reloaded2.ytdlp_cookies_file, "")
+                self.assertEqual(reloaded2.spotify_client_id, "myclientid1234")
+
+                # Clear all
+                reg.execute(app, "auth clear")
+                reloaded3 = ConfigManager(xdg).load()
+                self.assertEqual(reloaded3.spotify_client_id, "")
+                self.assertEqual(reloaded3.spotify_client_secret, "")
+            finally:
+                app.cleanup()
+
+            # CLI --save-auth, --auth-status, and --auth-clear
+            cli_out = io.StringIO()
+            cli_err = io.StringIO()
+            rc = cli_main(
+                [
+                    "--cookies-from-browser",
+                    "firefox",
+                    "--cookies",
+                    str(cookie_file),
+                    "--spotify-client-id",
+                    "cli_id_9876",
+                    "--spotify-client-secret",
+                    "cli_sec_5432",
+                    "-j",
+                    "3",
+                    "--save-auth",
+                ],
+                xdg_paths=xdg,
+                stream=cli_out,
+                stderr=cli_err,
+            )
+            self.assertEqual(rc, 0, msg=cli_err.getvalue())
+            self.assertIn("browser:firefox (config)", cli_out.getvalue())
+            self.assertIn("workers    : 3", cli_out.getvalue())
+            self.assertNotIn("cli_sec_5432", cli_out.getvalue())
+
+            cfg_cli = ConfigManager(xdg).load()
+            self.assertEqual(cfg_cli.ytdlp_cookies_from_browser, "firefox")
+            self.assertEqual(cfg_cli.ytdlp_cookies_file, str(cookie_file))
+            self.assertEqual(cfg_cli.spotify_client_id, "cli_id_9876")
+            self.assertEqual(cfg_cli.download_workers, 3)
+
+            cli_out2 = io.StringIO()
+            rc2 = cli_main(["--auth-clear", "all"], xdg_paths=xdg, stream=cli_out2, stderr=cli_err)
+            self.assertEqual(rc2, 0)
+            self.assertIn("youtube    : unauthenticated", cli_out2.getvalue())
+            cfg_cleared = ConfigManager(xdg).load()
+            self.assertEqual(cfg_cleared.ytdlp_cookies_from_browser, "")
+            self.assertEqual(cfg_cleared.spotify_client_id, "")
+
 
 if __name__ == "__main__":
     unittest.main()

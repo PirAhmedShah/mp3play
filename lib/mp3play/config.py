@@ -469,6 +469,8 @@ def _clone_app_config(cfg: AppConfig) -> AppConfig:
         download_workers=cfg.download_workers,
         spotify_client_id=cfg.spotify_client_id,
         spotify_client_secret=cfg.spotify_client_secret,
+        ytdlp_cookies_from_browser=cfg.ytdlp_cookies_from_browser,
+        ytdlp_cookies_file=cfg.ytdlp_cookies_file,
     )
 
 
@@ -717,6 +719,14 @@ class ConfigManager:
         csec_raw = raw_get("spotify_client_secret")
         spotify_client_secret = _coerce_str(csec_raw, "") if csec_raw is not None else ""
 
+        cfb_raw = raw_get("ytdlp_cookies_from_browser")
+        ytdlp_cookies_from_browser = (
+            _coerce_str(cfb_raw, "") if cfb_raw is not None else ""
+        )
+
+        cf_raw = raw_get("ytdlp_cookies_file")
+        ytdlp_cookies_file = _coerce_str(cf_raw, "") if cf_raw is not None else ""
+
         return AppConfig(
             theme=theme,
             view_mode=view_mode,
@@ -739,6 +749,8 @@ class ConfigManager:
             download_workers=download_workers,
             spotify_client_id=spotify_client_id,
             spotify_client_secret=spotify_client_secret,
+            ytdlp_cookies_from_browser=ytdlp_cookies_from_browser,
+            ytdlp_cookies_file=ytdlp_cookies_file,
         )
 
     @staticmethod
@@ -813,6 +825,12 @@ class ConfigManager:
             ),
             "spotify_client_id": _coerce_str(config.spotify_client_id, ""),
             "spotify_client_secret": _coerce_str(config.spotify_client_secret, ""),
+            "ytdlp_cookies_from_browser": _coerce_str(
+                getattr(config, "ytdlp_cookies_from_browser", ""), ""
+            ),
+            "ytdlp_cookies_file": _coerce_str(
+                getattr(config, "ytdlp_cookies_file", ""), ""
+            ),
         }
 
     def load(self) -> AppConfig:

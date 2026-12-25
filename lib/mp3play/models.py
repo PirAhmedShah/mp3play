@@ -664,6 +664,8 @@ class AppConfig:
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS
     spotify_client_id: str = ""
     spotify_client_secret: str = ""
+    ytdlp_cookies_from_browser: str = ""
+    ytdlp_cookies_file: str = ""
 
 
 @dataclass(frozen=True, slots=True)

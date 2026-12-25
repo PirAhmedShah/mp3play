@@ -281,6 +281,54 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--cookies-from-browser",
+        dest="cookies_from_browser",
+        type=str,
+        default=None,
+        metavar="BROWSER",
+        help="browser name (or BROWSER:PROFILE) passed to yt-dlp for YouTube authentication (e.g. firefox, chrome)",
+    )
+    ap.add_argument(
+        "--cookies",
+        dest="cookies_file",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="Netscape cookies.txt file passed to yt-dlp for YouTube authentication",
+    )
+    ap.add_argument(
+        "--spotify-client-id",
+        dest="spotify_client_id",
+        type=str,
+        default=None,
+        metavar="ID",
+        help="Spotify Web API client ID (combine with --spotify-client-secret and --save-auth to persist)",
+    )
+    ap.add_argument(
+        "--spotify-client-secret",
+        dest="spotify_client_secret",
+        type=str,
+        default=None,
+        metavar="SECRET",
+        help="Spotify Web API client secret (combine with --spotify-client-id and --save-auth to persist)",
+    )
+    ap.add_argument(
+        "--auth-status",
+        action="store_true",
+        help="show YouTube (yt-dlp) and Spotify Web API authentication status and exit",
+    )
+    ap.add_argument(
+        "--save-auth",
+        action="store_true",
+        help="persist provided --cookies-from-browser, --cookies, --spotify-client-id/secret, or -j workers to config",
+    )
+    ap.add_argument(
+        "--auth-clear",
+        choices=("all", "youtube", "browser", "cookies", "spotify"),
+        default=None,
+        help="clear persisted authentication settings (all, youtube, browser, cookies, or spotify)",
+    )
+    ap.add_argument(
         "--version",
         action="store_true",
         help="print version and exit",
@@ -323,6 +371,76 @@ def _print_presets(out: TextIO) -> None:
     for name, preset in BUILTIN_EQ_PRESETS.items():
         gains = " ".join(f"{g:+4.1f}" for g in preset.bands)
         print(f"  {name:<12} [{gains}] dB", file=out)
+
+
+def _mask_cli_secret(value: str) -> str:
+    s = value.strip()
+    if not s:
+        return ""
+    if len(s) <= 6:
+        return "*" * len(s)
+    return f"{s[:4]}…{s[-2:]}"
+
+
+def _print_auth_status(config: Any, xdg_paths: XdgPaths, out: TextIO) -> None:
+    env_browser = os.environ.get("MP3PLAY_COOKIES_FROM_BROWSER", "").strip()
+    cfg_browser = str(getattr(config, "ytdlp_cookies_from_browser", "") or "").strip()
+    env_cookies = os.environ.get("MP3PLAY_COOKIES", "").strip()
+    cfg_cookies = str(getattr(config, "ytdlp_cookies_file", "") or "").strip()
+
+    yt_browser = env_browser or cfg_browser
+    yt_browser_src = "env" if env_browser else ("config" if cfg_browser else "")
+    yt_cookies = env_cookies or cfg_cookies
+    yt_cookies_src = "env" if env_cookies else ("config" if cfg_cookies else "")
+    yt_parts: list[str] = []
+    if yt_browser:
+        b_disp = yt_browser
+        try:
+            from .downloader import (
+                list_chromium_profiles,
+                resolve_browser_cookie_spec,
+            )
+
+            norm_b, (b_name, b_prof, _kr, _ct), note = resolve_browser_cookie_spec(
+                yt_browser
+            )
+            if note:
+                b_disp = f"{yt_browser} -> {norm_b}"
+            elif b_prof:
+                for folder, disp in list_chromium_profiles(b_name):
+                    if folder == b_prof and disp:
+                        b_disp = f"{yt_browser} ({disp})"
+                        break
+        except Exception:
+            pass
+        yt_parts.append(f"browser:{b_disp} ({yt_browser_src})")
+    if yt_cookies:
+        exp = os.path.expanduser(yt_cookies)
+        flag = "ok" if os.path.isfile(exp) else "missing!"
+        yt_parts.append(f"file:{yt_cookies} ({yt_cookies_src}, {flag})")
+    yt_label = ", ".join(yt_parts) if yt_parts else "unauthenticated"
+
+    env_cid = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
+    env_csec = os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
+    cfg_cid = str(getattr(config, "spotify_client_id", "") or "").strip()
+    cfg_csec = str(getattr(config, "spotify_client_secret", "") or "").strip()
+    sp_cid = env_cid or cfg_cid
+    sp_csec = env_csec or cfg_csec
+    if sp_cid and sp_csec:
+        sp_src = "env" if (env_cid and env_csec) else ("config" if (cfg_cid and cfg_csec) else "mixed")
+        sp_label = f"Web API ({_mask_cli_secret(sp_cid)}, {sp_src})"
+    elif sp_cid or sp_csec:
+        sp_label = "incomplete (need both client_id and client_secret)"
+    else:
+        sp_label = "public embed (unauthenticated)"
+
+    workers = _resolve_download_workers(None, config)
+    worker_note = " (high; may trigger YouTube bot check)" if workers > 8 else ""
+    print("Authentication Status:", file=out)
+    print(f"  youtube    : {yt_label}", file=out)
+    print(f"  spotify    : {sp_label}", file=out)
+    print(f"  workers    : {workers}{worker_note}", file=out)
+    print(f"  config     : {xdg_paths.config_file}", file=out)
 
 
 def _resolve_download_workers(cli_workers: int | None, config: Any) -> int:
@@ -1001,7 +1119,99 @@ def main(
     from .config import ConfigManager, SessionStore, XdgPaths
 
     paths_obj = xdg_paths if xdg_paths is not None else XdgPaths()
-    config = ConfigManager(paths_obj).load()
+    cfg_mgr = ConfigManager(paths_obj)
+    config = cfg_mgr.load()
+
+    _supported_browsers = frozenset(
+        ("brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale")
+    )
+    auth_mutated = False
+    if args.auth_clear:
+        kind = args.auth_clear
+        if kind in ("all", "youtube", "browser"):
+            config.ytdlp_cookies_from_browser = ""
+        if kind in ("all", "youtube", "cookies"):
+            config.ytdlp_cookies_file = ""
+        if kind in ("all", "spotify"):
+            config.spotify_client_id = ""
+            config.spotify_client_secret = ""
+        auth_mutated = True
+
+    if args.cookies_from_browser:
+        from .downloader import (
+            chromium_browser_data_dir,
+            list_chromium_profiles,
+            resolve_browser_cookie_spec,
+        )
+
+        raw_b = args.cookies_from_browser.strip()
+        try:
+            norm_b, (base_b, prof_b, _kr, _ct), note_b = resolve_browser_cookie_spec(
+                raw_b
+            )
+        except ValueError as exc:
+            print(f"mp3play: {exc}", file=err)
+            return 2
+        if prof_b and not note_b:
+            data_dir = chromium_browser_data_dir(base_b)
+            if data_dir and os.path.isdir(data_dir):
+                expanded = os.path.expanduser(prof_b)
+                if not os.path.isdir(expanded) and not os.path.isdir(
+                    os.path.join(data_dir, prof_b)
+                ):
+                    avail = list_chromium_profiles(base_b)
+                    if avail:
+                        choices = ", ".join(
+                            f"{f} ({d})" if d else f for f, d in avail
+                        )
+                        print(
+                            f"mp3play: {base_b} profile '{prof_b}' not found "
+                            f"(available: {choices})",
+                            file=err,
+                        )
+                        return 2
+        if note_b:
+            print(f"mp3play: {note_b}", file=err)
+        config.ytdlp_cookies_from_browser = norm_b
+        if args.save_auth:
+            auth_mutated = True
+
+    if args.cookies_file:
+        exp_c = os.path.abspath(os.path.expanduser(args.cookies_file.strip()))
+        if not os.path.isfile(exp_c):
+            print(f"mp3play: cookie file not found: {exp_c}", file=err)
+            return 2
+        config.ytdlp_cookies_file = exp_c
+        if args.save_auth:
+            auth_mutated = True
+
+    if args.spotify_client_id is not None or args.spotify_client_secret is not None:
+        cid_in = (args.spotify_client_id or "").strip()
+        csec_in = (args.spotify_client_secret or "").strip()
+        if not cid_in or not csec_in:
+            print(
+                "mp3play: provide both --spotify-client-id and --spotify-client-secret",
+                file=err,
+            )
+            return 2
+        config.spotify_client_id = cid_in
+        config.spotify_client_secret = csec_in
+        if args.save_auth:
+            auth_mutated = True
+
+    if args.save_auth and args.download_workers is not None:
+        config.download_workers = args.download_workers
+        auth_mutated = True
+
+    if auth_mutated:
+        cfg_mgr.save(config)
+
+    if args.auth_status or ((args.save_auth or args.auth_clear) and not args.paths and not args.resume):
+        if auth_mutated:
+            print(f"Saved auth settings to {paths_obj.config_file}", file=out)
+        _print_auth_status(config, paths_obj, out)
+        return 0
+
     resolved_workers = _resolve_download_workers(args.download_workers, config)
 
     resumed_session: Any = None

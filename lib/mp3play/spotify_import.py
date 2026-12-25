@@ -56,6 +56,8 @@ __all__ = [
 ]
 
 _ENV_DOWNLOAD_WORKERS = "MP3PLAY_DOWNLOAD_WORKERS"
+_ENV_COOKIES_FROM_BROWSER = "MP3PLAY_COOKIES_FROM_BROWSER"
+_ENV_COOKIES_FILE = "MP3PLAY_COOKIES"
 _PROGRESS_THROTTLE_SECS = 0.10
 _MAX_INLINE_ACTIVE_LABELS = 2
 
@@ -1290,6 +1292,8 @@ def build_importer(
     supported_exts: tuple[str, ...] | None = None,
     progress_cb: Callable[[str], None] | None = None,
     max_workers: int | None = None,
+    cookies_from_browser: str | None = None,
+    cookies_file: str | None = None,
 ) -> SpotifyImporter:
     """Create a production importer wired from config/XDG paths."""
     resolved_music = (
@@ -1304,6 +1308,18 @@ def build_importer(
             "library.sqlite3",
         )
     resolved_workers = _resolve_workers(config, max_workers)
+    resolved_cfb = (
+        (cookies_from_browser or "").strip()
+        or os.environ.get(_ENV_COOKIES_FROM_BROWSER, "").strip()
+        or str(getattr(config, "ytdlp_cookies_from_browser", "") or "").strip()
+        or None
+    )
+    resolved_cf = (
+        (cookies_file or "").strip()
+        or os.environ.get(_ENV_COOKIES_FILE, "").strip()
+        or str(getattr(config, "ytdlp_cookies_file", "") or "").strip()
+        or None
+    )
     resolver = SpotifyResolver(
         client_id=config.spotify_client_id or None,
         client_secret=config.spotify_client_secret or None,
@@ -1312,6 +1328,8 @@ def build_importer(
         resolved_music,
         audio_format=config.download_format,
         audio_quality=config.download_quality,
+        cookies_from_browser=resolved_cfb,
+        cookies_file=resolved_cf,
     )
     library = SongLibrary(
         resolved_music,

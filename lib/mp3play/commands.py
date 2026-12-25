@@ -1154,6 +1154,10 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
         ctx.show_spotify_status()
         return
 
+    if sub in ("auth", "login", "cookies"):
+        _cmd_auth(ctx, rest if sub != "cookies" else f"cookies {rest}".strip())
+        return
+
     if sub in ("dir", "music-dir", "library", "path"):
         if not rest:
             ctx.set_spotify_music_dir(None)
@@ -1241,7 +1245,80 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
         return
 
     raise ValueError(
-        f"usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | workers [1-{MAX_DOWNLOAD_WORKERS}] | status | cancel]"
+        f"usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | workers [1-{MAX_DOWNLOAD_WORKERS}] | auth [...] | retry | failed | status | cancel]"
+    )
+
+
+def _cmd_auth(ctx: Any, arg: str) -> None:
+    cleaned = arg.strip()
+    if not cleaned:
+        show_fn = getattr(ctx, "show_auth_status", None)
+        if callable(show_fn):
+            show_fn()
+            return
+        raise ValueError("auth status is not supported in this context")
+
+    parts = cleaned.split(None, 1)
+    sub = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if sub in ("status", "show", "info") and not rest:
+        show_fn = getattr(ctx, "show_auth_status", None)
+        if callable(show_fn):
+            show_fn()
+            return
+        raise ValueError("auth status is not supported in this context")
+
+    if sub in ("browser", "yt-browser", "youtube-browser"):
+        setter = getattr(ctx, "set_youtube_auth_browser", None)
+        if not callable(setter):
+            raise ValueError("YouTube browser auth is not supported in this context")
+        if not rest:
+            raise ValueError("usage: auth browser <firefox|chrome|chromium|brave|edge|...|clear>")
+        toks = _safe_shlex_split(rest)
+        if len(toks) == 1:
+            spec = toks[0]
+        elif ":" in rest:
+            # Allow unquoted spaces in profile names like `auth browser chrome:Profile 2`.
+            spec = rest.strip()
+        else:
+            raise ValueError("usage: auth browser <browser[:profile]|clear>")
+        setter(spec)
+        return
+
+    if sub in ("cookies", "cookie", "file", "yt-cookies"):
+        setter = getattr(ctx, "set_youtube_auth_cookies", None)
+        if not callable(setter):
+            raise ValueError("YouTube cookie file auth is not supported in this context")
+        if not rest:
+            raise ValueError("usage: auth cookies <path/to/cookies.txt|clear>")
+        toks = _safe_shlex_split(rest)
+        target = toks[0] if len(toks) == 1 else rest
+        setter(target)
+        return
+
+    if sub in ("spotify", "sp"):
+        setter = getattr(ctx, "set_spotify_auth", None)
+        if not callable(setter):
+            raise ValueError("Spotify Web API auth is not supported in this context")
+        toks = _safe_shlex_split(rest)
+        if len(toks) != 2:
+            raise ValueError("usage: auth spotify <client_id> <client_secret>")
+        setter(toks[0], toks[1])
+        return
+
+    if sub in ("clear", "reset", "logout", "off"):
+        clear_fn = getattr(ctx, "clear_auth", None)
+        if not callable(clear_fn):
+            raise ValueError("clearing auth is not supported in this context")
+        toks = rest.split()
+        if len(toks) > 1:
+            raise ValueError("usage: auth clear [all|youtube|browser|cookies|spotify]")
+        clear_fn(toks[0] if toks else "all")
+        return
+
+    raise ValueError(
+        "usage: auth [status | browser <name> | cookies <file> | spotify <id> <secret> | clear [all|youtube|browser|cookies|spotify]]"
     )
 
 
@@ -1453,6 +1530,20 @@ _SPOTIFY_SUB_OPTS: tuple[str, ...] = (
     "cancel",
 )
 _SPOTIFY_RETRY_OPTS: tuple[str, ...] = ("all", "retryable")
+_AUTH_SUB_OPTS: tuple[str, ...] = ("status", "browser", "cookies", "spotify", "clear")
+_AUTH_BROWSER_OPTS: tuple[str, ...] = (
+    "brave",
+    "chrome",
+    "chromium",
+    "edge",
+    "firefox",
+    "opera",
+    "safari",
+    "vivaldi",
+    "whale",
+    "clear",
+)
+_AUTH_CLEAR_OPTS: tuple[str, ...] = ("all", "youtube", "browser", "cookies", "spotify")
 _WORKER_OPTS: tuple[str, ...] = ("1", "2", "4", "8", "12", "16", "24", "32")
 
 
@@ -1596,11 +1687,29 @@ def _complete_add_or_export(_ctx: Any, arg: str) -> list[str]:
     return _complete_path(cur)
 
 
-def _complete_spotify(_ctx: Any, arg: str) -> list[str]:
+def _complete_auth(_ctx: Any, arg: str) -> list[str]:
+    done, cur, _ = _split_arg_tokens(arg)
+    if not done:
+        return _complete_prefix_static(_AUTH_SUB_OPTS, cur)
+    sub = done[0].lower()
+    if len(done) == 1:
+        if sub in ("browser", "yt-browser", "youtube-browser"):
+            return _complete_prefix_static(_AUTH_BROWSER_OPTS, cur)
+        if sub in ("cookies", "cookie", "file", "yt-cookies"):
+            return _complete_path(cur)
+        if sub in ("clear", "reset", "logout", "off"):
+            return _complete_prefix_static(_AUTH_CLEAR_OPTS, cur)
+    return []
+
+
+def _complete_spotify(ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if not done:
         return _complete_prefix_static(_SPOTIFY_SUB_OPTS, cur)
     sub = done[0].lower()
+    if sub in ("auth", "login"):
+        sub_arg = arg.lstrip()[len(done[0]) :].lstrip()
+        return _complete_auth(ctx, sub_arg)
     if len(done) == 1:
         if sub in ("dir", "music-dir", "library", "path"):
             return _complete_path(cur)
@@ -1851,10 +1960,19 @@ def _build_default_template() -> tuple[
             name="spotify",
             aliases=("sp", "spot"),
             category="Playlist & Queue",
-            usage="spotify [url|add|replace|dir|download|workers|status|cancel]",
+            usage="spotify [url|add|replace|dir|download|workers|auth|retry|failed|status|cancel]",
             summary="Import Spotify track/album/playlist or configure downloader",
             handler=_cmd_spotify,
             completer=_complete_spotify,
+        ),
+        CommandSpec(
+            name="auth",
+            aliases=(),
+            category="Playlist & Queue",
+            usage="auth [status|browser <name>|cookies <file>|spotify <id> <secret>|clear]",
+            summary="Show or persist YouTube (yt-dlp) & Spotify Web API auth",
+            handler=_cmd_auth,
+            completer=_complete_auth,
         ),
         CommandSpec(
             name="workers",

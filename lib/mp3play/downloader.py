@@ -181,12 +181,232 @@ _NO_MATCH_RE = re.compile(
     r"no good match|no matching audio source|produced no audio file",
     re.IGNORECASE,
 )
+_PREVIEW_ONLY_RE = re.compile(
+    r"preview clip|is a preview",
+    re.IGNORECASE,
+)
+_FORMAT_UNAVAILABLE_RE = re.compile(
+    r"requested format is not available|only images are available|"
+    r"signature solving failed|n challenge solving failed",
+    re.IGNORECASE,
+)
+_DURATION_MISMATCH_RE = re.compile(
+    r"duration\s+\d+(?:\.\d+)?s?\s+does not match expected",
+    re.IGNORECASE,
+)
+_AUTH_COOKIE_ERR_RE = re.compile(
+    r"could not find .+ cookies database|cannot find .+ cookies|"
+    r"failed to decrypt .+ cookie|unsupported browser specified for cookies|"
+    r"unsupported keyring specified for cookies|cookiefile .*not found|"
+    r"invalid cookies from browser|secretstorage not available|"
+    r"failed to load cookies|keyring .*not available",
+    re.IGNORECASE,
+)
 _MAX_CANDIDATES_PER_SOURCE = 3
 _CANDIDATE_FALLBACK_CATEGORIES = frozenset(
-    ("unavailable", "geo_blocked", "age_restricted", "forbidden", "ffmpeg_encode_error")
+    (
+        "unavailable",
+        "geo_blocked",
+        "age_restricted",
+        "forbidden",
+        "ffmpeg_encode_error",
+        "preview_only",
+        "format_unavailable",
+        "duration_mismatch",
+    )
 )
-_FATAL_LOCAL_CATEGORIES = frozenset(("missing_dependency", "disk_error"))
+_FATAL_LOCAL_CATEGORIES = frozenset(("missing_dependency", "disk_error", "auth_error"))
 _TRANSIENT_CATEGORIES = frozenset(("rate_limited", "network_timeout"))
+_SECONDARY_FAILURE_CATEGORIES = frozenset(("no_match", "preview_only", "duration_mismatch"))
+
+SUPPORTED_COOKIE_BROWSERS = frozenset(
+    ("brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale")
+)
+_CHROMIUM_COOKIE_BROWSERS = frozenset(
+    ("brave", "chrome", "chromium", "edge", "vivaldi", "whale")
+)
+_BROWSER_SPEC_RE = re.compile(
+    r"""(?x)
+    (?P<name>[^+:]+)
+    (?:\s*\+\s*(?P<keyring>[^:]+))?
+    (?:\s*:\s*(?!:)(?P<profile>.+?))?
+    (?:\s*::\s*(?P<container>.+))?
+    """
+)
+
+
+def parse_browser_cookie_spec(
+    spec: str,
+) -> tuple[str, str | None, str | None, str | None]:
+    """Parse yt-dlp's ``BROWSER[+KEYRING][:PROFILE][::CONTAINER]`` syntax."""
+    raw = str(spec or "").strip()
+    mobj = _BROWSER_SPEC_RE.fullmatch(raw)
+    if not mobj:
+        raise ValueError(f"invalid browser cookie spec: {raw!r}")
+    browser = (mobj.group("name") or "").strip().lower()
+    if browser not in SUPPORTED_COOKIE_BROWSERS:
+        allowed = ", ".join(sorted(SUPPORTED_COOKIE_BROWSERS))
+        raise ValueError(
+            f"unsupported browser '{browser}' (supported: {allowed})"
+        )
+    keyring = (mobj.group("keyring") or "").strip().upper() or None
+    profile = (mobj.group("profile") or "").strip() or None
+    container = (mobj.group("container") or "").strip() or None
+    return (browser, profile, keyring, container)
+
+
+def format_browser_cookie_spec(
+    browser: str,
+    profile: str | None = None,
+    keyring: str | None = None,
+    container: str | None = None,
+) -> str:
+    """Serialize a parsed browser cookie tuple back to yt-dlp CLI syntax."""
+    out = browser.strip().lower()
+    if keyring:
+        out += f"+{keyring.strip().lower()}"
+    if profile:
+        out += f":{profile.strip()}"
+    if container:
+        out += f"::{container.strip()}"
+    return out
+
+
+def chromium_browser_data_dir(
+    browser_name: str, *, home_dir: str | None = None
+) -> str | None:
+    """Return the platform default user-data directory for Chromium browsers."""
+    b = browser_name.strip().lower()
+    if b not in _CHROMIUM_COOKIE_BROWSERS:
+        return None
+    home = os.path.expanduser("~") if home_dir is None else os.path.abspath(home_dir)
+    if sys.platform in ("cygwin", "win32"):
+        local_app = os.environ.get("LOCALAPPDATA") or os.path.join(
+            home, "AppData", "Local"
+        )
+        rel_map = {
+            "brave": os.path.join("BraveSoftware", "Brave-Browser", "User Data"),
+            "chrome": os.path.join("Google", "Chrome", "User Data"),
+            "chromium": os.path.join("Chromium", "User Data"),
+            "edge": os.path.join("Microsoft", "Edge", "User Data"),
+            "vivaldi": os.path.join("Vivaldi", "User Data"),
+            "whale": os.path.join("Naver", "Naver Whale", "User Data"),
+        }
+        return os.path.join(local_app, rel_map[b])
+    if sys.platform == "darwin":
+        app_support = os.path.join(home, "Library", "Application Support")
+        rel_map = {
+            "brave": os.path.join("BraveSoftware", "Brave-Browser"),
+            "chrome": os.path.join("Google", "Chrome"),
+            "chromium": "Chromium",
+            "edge": "Microsoft Edge",
+            "vivaldi": "Vivaldi",
+            "whale": os.path.join("Naver", "Whale"),
+        }
+        return os.path.join(app_support, rel_map[b])
+    xdg_cfg = (
+        os.environ.get("XDG_CONFIG_HOME")
+        if home_dir is None
+        else None
+    ) or os.path.join(home, ".config")
+    rel_map = {
+        "brave": os.path.join("BraveSoftware", "Brave-Browser"),
+        "chrome": "google-chrome",
+        "chromium": "chromium",
+        "edge": "microsoft-edge",
+        "vivaldi": "vivaldi",
+        "whale": "naver-whale",
+    }
+    return os.path.join(xdg_cfg, rel_map[b])
+
+
+def list_chromium_profiles(
+    browser_name: str, *, home_dir: str | None = None
+) -> list[tuple[str, str]]:
+    """Return ``[(folder_name, display_name), ...]`` for a Chromium browser."""
+    data_dir = chromium_browser_data_dir(browser_name, home_dir=home_dir)
+    if not data_dir or not os.path.isdir(data_dir):
+        return []
+    display_by_folder: dict[str, str] = {}
+    local_state = os.path.join(data_dir, "Local State")
+    if os.path.isfile(local_state):
+        try:
+            import json
+
+            with open(local_state, "r", encoding="utf-8", errors="replace") as fh:
+                parsed = json.load(fh)
+            info_cache = parsed.get("profile", {}).get("info_cache", {})
+            if isinstance(info_cache, dict):
+                for folder, meta in info_cache.items():
+                    if isinstance(folder, str) and isinstance(meta, dict):
+                        disp = str(meta.get("name") or "").strip()
+                        display_by_folder[folder] = disp
+        except Exception:
+            pass
+    folders: set[str] = set()
+    try:
+        for entry in os.scandir(data_dir):
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if (
+                name in display_by_folder
+                or name == "Default"
+                or name.startswith("Profile ")
+                or os.path.isfile(os.path.join(entry.path, "Cookies"))
+                or os.path.isfile(os.path.join(entry.path, "Network", "Cookies"))
+            ):
+                folders.add(name)
+    except OSError:
+        pass
+    out = [(folder, display_by_folder.get(folder, "")) for folder in sorted(folders)]
+    return out
+
+
+def resolve_browser_cookie_spec(
+    spec: str, *, home_dir: str | None = None
+) -> tuple[str, tuple[str, str | None, str | None, str | None], str | None]:
+    """Normalize a browser cookie spec and map Chromium display names to folders.
+
+    Chrome stores profiles in directories like ``Default`` or ``Profile 2``
+    even when the UI shows a custom name like ``Addax3``. When a user passes
+    ``chrome:addax3``, this looks up ``Local State`` and maps it to
+    ``chrome:Profile 2``.
+    """
+    browser, profile, keyring, container = parse_browser_cookie_spec(spec)
+    note: str | None = None
+    if profile and browser in _CHROMIUM_COOKIE_BROWSERS:
+        expanded = os.path.expanduser(profile)
+        data_dir = chromium_browser_data_dir(browser, home_dir=home_dir)
+        direct_exists = os.path.isdir(expanded) or (
+            bool(data_dir) and os.path.isdir(os.path.join(data_dir, profile))
+        )
+        if not direct_exists and data_dir and os.path.isdir(data_dir):
+            profiles = list_chromium_profiles(browser, home_dir=home_dir)
+            low = profile.lower()
+            # 1) Case-insensitive folder name match (e.g. "profile 2" -> "Profile 2")
+            matched: tuple[str, str] | None = None
+            for folder, disp in profiles:
+                if folder.lower() == low:
+                    matched = (folder, disp)
+                    break
+            # 2) Case-insensitive UI display name match (e.g. "addax3" -> "Profile 2")
+            if matched is None:
+                for folder, disp in profiles:
+                    if disp and disp.lower() == low:
+                        matched = (folder, disp)
+                        break
+            if matched is not None:
+                folder, disp = matched
+                old_profile = profile
+                profile = folder
+                disp_part = f" ({disp})" if disp else ""
+                note = (
+                    f"resolved {browser} profile '{old_profile}' -> "
+                    f"'{folder}'{disp_part}"
+                )
+    normalized = format_browser_cookie_spec(browser, profile, keyring, container)
+    return normalized, (browser, profile, keyring, container), note
 
 _VERSION_WORDS = (
     "live",
@@ -208,15 +428,36 @@ _VERSION_WORDS_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(w) for w in _VERSION_WORDS) + r")\b"
 )
 _OFFICIAL_HINT_RE = re.compile(r"\b(?:topic|official audio|official)\b")
-_DURATION_ABS_TOLERANCE_SECS = 45.0
-_DURATION_REL_TOLERANCE = 0.4
+_DURATION_ABS_TOLERANCE_SECS = 25.0
+_DURATION_REL_TOLERANCE = 0.22
+_SOUNDCLOUD_PREVIEW_MAX_SECS = 35.0
+_MIN_ARTIST_SCORE = 0.25
+
+
+def _is_soundcloud_source(source: str = "", url: str = "") -> bool:
+    if source and source.lower().startswith("scsearch"):
+        return True
+    if url and "soundcloud.com" in url.lower():
+        return True
+    return False
+
+
+def _is_soundcloud_preview_duration(expected_s: float, actual_s: float) -> bool:
+    """Return True when ``actual_s`` looks like SoundCloud's 30s Go+ preview clip."""
+    if actual_s <= 0.0:
+        return False
+    if actual_s <= _SOUNDCLOUD_PREVIEW_MAX_SECS and (
+        expected_s <= 0.0 or expected_s > 40.0
+    ):
+        return True
+    return False
 
 
 def _duration_mismatch_rejected(expected_s: float, actual_s: float) -> bool:
     """Return True when ``actual_s`` is far too different from ``expected_s``.
 
     Prevents short preview/sample clips (e.g. SoundCloud's 30-second preview
-    streams) from being accepted as the requested track.
+    streams) and long loops/compilations from being accepted as the track.
     """
     if expected_s <= 0.0 or actual_s <= 0.0:
         return False
@@ -312,11 +553,29 @@ def classify_download_error(error: BaseException | str) -> DownloadFailureInfo:
             retryable=True if error.retryable is None else bool(error.retryable),
             detail=raw,
         )
+    if _AUTH_COOKIE_ERR_RE.search(raw):
+        if "secretstorage" in raw.lower():
+            hint = (
+                "Install `secretstorage` (`pip install secretstorage` or `apt install python3-secretstorage`) "
+                "for Linux Chrome cookies, or use `auth cookies <cookies.txt>` / `auth browser firefox`"
+            )
+        else:
+            hint = (
+                "Check `auth status` or update `auth browser <browser>:<profile>` "
+                "(Chrome uses folder names like `Profile 2`)"
+            )
+        return DownloadFailureInfo(
+            category="auth_error",
+            reason="Browser/cookie authentication error",
+            hint=hint,
+            retryable=False,
+            detail=raw,
+        )
     if _BOT_CHECK_RE.search(raw):
         return DownloadFailureInfo(
             category="bot_check",
             reason="YouTube bot check triggered",
-            hint="Wait a bit, update yt-dlp, or lower workers (`spotify workers 2`)",
+            hint="Lower workers (`-j 2` / `spotify workers 2`), wait, or sign in via `--cookies-from-browser firefox` / `--cookies`",
             retryable=True,
             detail=raw,
         )
@@ -389,6 +648,30 @@ def classify_download_error(error: BaseException | str) -> DownloadFailureInfo:
             category="ffmpeg_encode_error",
             reason="FFmpeg conversion/tagging failed",
             hint="Check ffmpeg codec support or retry another format",
+            retryable=False,
+            detail=raw,
+        )
+    if _PREVIEW_ONLY_RE.search(raw):
+        return DownloadFailureInfo(
+            category="preview_only",
+            reason="Only a preview clip is available (rejected)",
+            hint="Skipped preview stream; retry when a full source is available",
+            retryable=False,
+            detail=raw,
+        )
+    if _FORMAT_UNAVAILABLE_RE.search(raw):
+        return DownloadFailureInfo(
+            category="format_unavailable",
+            reason="No downloadable audio format available",
+            hint="Ensure a JS runtime (node/deno) + yt-dlp-ejs are available or update yt-dlp",
+            retryable=False,
+            detail=raw,
+        )
+    if _DURATION_MISMATCH_RE.search(raw):
+        return DownloadFailureInfo(
+            category="duration_mismatch",
+            reason="Audio duration does not match track",
+            hint="Skipped mismatched audio; retry later",
             retryable=False,
             detail=raw,
         )
@@ -515,9 +798,16 @@ def _score_candidate_prepared(
             if marker not in exp_markers:
                 return -1.0
 
-    # Hard-reject gross duration mismatches such as 30s preview clips.
-    if prep.expected_s > 0.0 and candidate.duration_secs > 0:
-        if _duration_mismatch_rejected(prep.expected_s, candidate.duration_secs):
+    # Hard-reject SoundCloud 30s Go+ previews even when Spotify duration is unknown
+    # or the track is relatively short, plus gross duration mismatches overall.
+    if candidate.duration_secs > 0:
+        if _is_soundcloud_source(candidate.source, candidate.url) and _is_soundcloud_preview_duration(
+            prep.expected_s, candidate.duration_secs
+        ):
+            return -1.0
+        if prep.expected_s > 0.0 and _duration_mismatch_rejected(
+            prep.expected_s, candidate.duration_secs
+        ):
             return -1.0
 
     cand_words = set(cand_title.split())
@@ -552,6 +842,11 @@ def _score_candidate_prepared(
             artist_score = scaled if scaled > artist_cov else artist_cov
         else:
             artist_score = artist_cov
+
+    # When an expected artist is known, reject uploads with virtually no artist overlap
+    # (prevents same-title tracks by unrelated artists from slipping in on fallback).
+    if prep.exp_a_words and artist_score < _MIN_ARTIST_SCORE:
+        return -1.0
 
     duration_score = 0.6
     duration_penalty = 0.0
@@ -1175,6 +1470,8 @@ class TrackDownloader:
         use_python_api: bool | None = None,
         socket_timeout: float = _DEFAULT_SOCKET_TIMEOUT,
         retries: int = _DEFAULT_RETRIES,
+        cookies_from_browser: str | None = None,
+        cookies_file: str | None = None,
     ) -> None:
         self.music_dir = os.path.abspath(os.path.expanduser(os.fspath(music_dir)))
         self.audio_format = (audio_format or "mp3").strip().lstrip(".").lower() or "mp3"
@@ -1190,6 +1487,25 @@ class TrackDownloader:
         self._use_python_api = use_python_api
         self.socket_timeout = max(1.0, float(socket_timeout))
         self.retries = max(0, int(retries))
+        raw_cfb = (cookies_from_browser or "").strip()
+        if raw_cfb:
+            try:
+                norm_cfb, cfb_tuple, _ = resolve_browser_cookie_spec(raw_cfb)
+                self.cookies_from_browser = norm_cfb
+                self._cookies_from_browser_tuple: tuple[
+                    str, str | None, str | None, str | None
+                ] | None = cfb_tuple
+            except ValueError:
+                self.cookies_from_browser = raw_cfb
+                self._cookies_from_browser_tuple = None
+        else:
+            self.cookies_from_browser = ""
+            self._cookies_from_browser_tuple = None
+        self.cookies_file = (
+            os.path.expanduser((cookies_file or "").strip())
+            if (cookies_file or "").strip()
+            else ""
+        )
 
         # Per-worker-thread reusable yt_dlp.YoutubeDL tracking + clean teardown.
         self._tls = threading.local()
@@ -1210,7 +1526,10 @@ class TrackDownloader:
         self._dest_lock = threading.Lock()
         self._encode_sem = threading.BoundedSemaphore(max(1, os.cpu_count() or 2))
         self._resolved_ffmpeg: str | None = None
+        self._resolved_ffprobe: str | None = None
+        self._ffprobe_checked: bool = False
         self._has_yt_dlp_spec: bool | None = None
+        self._has_yt_dlp_ejs_spec: bool | None = None
 
     def __enter__(self) -> TrackDownloader:
         return self
@@ -1260,6 +1579,44 @@ class TrackDownloader:
             cached = importlib.util.find_spec("yt_dlp") is not None
             self._has_yt_dlp_spec = cached
         return cached
+
+    def _has_yt_dlp_ejs(self) -> bool:
+        cached = self._has_yt_dlp_ejs_spec
+        if cached is None:
+            import importlib.util
+
+            cached = importlib.util.find_spec("yt_dlp_ejs") is not None
+            self._has_yt_dlp_ejs_spec = cached
+        return cached
+
+    def _detect_js_runtimes(self) -> dict[str, dict[str, str]]:
+        """Detect installed JS runtimes (deno/node/bun/quickjs) for yt-dlp EJS."""
+        import shutil
+
+        which_fn = self._which or shutil.which
+        found: dict[str, dict[str, str]] = {}
+        for rt_name, exe_name in (
+            ("deno", "deno"),
+            ("node", "node"),
+            ("bun", "bun"),
+            ("quickjs", "qjs"),
+        ):
+            path = which_fn(exe_name)
+            if path:
+                found[rt_name] = {"path": str(path)}
+        return found
+
+    def _ytdlp_js_cli_args(self) -> list[str]:
+        """CLI flags enabling detected JS runtimes + EJS fallback when running real yt-dlp."""
+        if self._runner is not None:
+            return []
+        args: list[str] = []
+        for rt_name, cfg in self._detect_js_runtimes().items():
+            rt_path = cfg.get("path")
+            args += ["--js-runtimes", f"{rt_name}:{rt_path}" if rt_path else rt_name]
+        if not self._has_yt_dlp_ejs():
+            args += ["--remote-components", "ejs:github"]
+        return args
 
     def _should_use_python_api(self) -> bool:
         if self._use_python_api is False:
@@ -1313,11 +1670,102 @@ class TrackDownloader:
         self._resolved_ffmpeg = exe
         return exe
 
+    def _ffprobe(self) -> str | None:
+        if self._ffprobe_checked:
+            return self._resolved_ffprobe
+        self._ffprobe_checked = True
+        exe: str | None = None
+        if self._ffmpeg_bin:
+            cand = os.path.join(os.path.dirname(self._ffmpeg_bin), "ffprobe")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                exe = cand
+        if exe is None:
+            exe = self._which_bin("ffprobe")
+        self._resolved_ffprobe = exe
+        return exe
+
+    def _probe_audio_duration(
+        self,
+        path: str,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+    ) -> float | None:
+        """Probe actual downloaded audio duration in seconds via ffprobe."""
+        if self._runner is not None:
+            return None
+        ffprobe = self._ffprobe()
+        if not ffprobe or not os.path.isfile(path):
+            return None
+        try:
+            res = self._run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=nw=1:nk=1",
+                    path,
+                ],
+                15.0,
+                cancel_cb=cancel_cb,
+            )
+        except DownloadCancelledError:
+            raise
+        except Exception:
+            return None
+        if self._returncode(res) != 0:
+            return None
+        raw = self._stdout(res).strip().splitlines()
+        if not raw:
+            return None
+        try:
+            val = float(raw[0].strip())
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return val
+
+    def _validate_downloaded_file(
+        self,
+        raw_path: str,
+        track: SpotifyTrack,
+        candidate: SearchCandidate,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+    ) -> None:
+        """Verify actual downloaded audio duration to block disguised previews/loops."""
+        actual_s = self._probe_audio_duration(raw_path, cancel_cb=cancel_cb)
+        if actual_s is None:
+            return
+        expected_s = track.duration_ms / 1000.0 if track.duration_ms > 0 else 0.0
+        if _is_soundcloud_source(candidate.source, candidate.url) and _is_soundcloud_preview_duration(
+            expected_s, actual_s
+        ):
+            raise DownloadError(
+                f"downloaded SoundCloud audio is a {actual_s:.0f}s preview clip",
+                category="preview_only",
+                reason="Only a preview clip is available (rejected)",
+                hint="Skipped preview stream; retry when a full source is available",
+                retryable=False,
+            )
+        if expected_s > 0.0 and _duration_mismatch_rejected(expected_s, actual_s):
+            raise DownloadError(
+                f"downloaded audio duration {actual_s:.0f}s does not match expected "
+                f"{expected_s:.0f}s",
+                category="duration_mismatch",
+                reason="Audio duration does not match track",
+                hint="Skipped mismatched audio; retry later",
+                retryable=False,
+            )
+
     def _format_selector(self) -> str:
         # Exclude preview/sample formats (e.g. SoundCloud's unauthenticated
         # 30-second 128k MP3 preview streams) so a preview-only URL fails
         # instead of silently producing a clipped track.
-        np = "format_id!*=?preview][format_id!*=?Preview"
+        np = "format_id!*=?preview][format_id!*=?Preview][format_note!*=?preview][url!*=?preview"
         fallback = f"bestaudio[{np}]/best[{np}]"
         if self.audio_format == "m4a":
             return (
@@ -1385,6 +1833,27 @@ class TrackDownloader:
             "ignoreerrors": False,
             "no_color": True,
         }
+        if self.cookies_file:
+            opts["cookiefile"] = self.cookies_file
+        if self._cookies_from_browser_tuple is not None:
+            opts["cookiesfrombrowser"] = self._cookies_from_browser_tuple
+        elif self.cookies_from_browser:
+            raw_spec = self.cookies_from_browser
+            if ":" in raw_spec:
+                browser, profile = raw_spec.split(":", 1)
+                opts["cookiesfrombrowser"] = (
+                    browser.strip(),
+                    profile.strip() or None,
+                    None,
+                    None,
+                )
+            else:
+                opts["cookiesfrombrowser"] = (raw_spec, None, None, None)
+        js_runtimes = self._detect_js_runtimes()
+        if js_runtimes:
+            opts["js_runtimes"] = js_runtimes
+        if not self._has_yt_dlp_ejs():
+            opts["remote_components"] = ["ejs:github"]
         ydl = yt_dlp_mod.YoutubeDL(opts)
         state = _YdlWorkerState(ydl=ydl, opts=opts, logger=logger, gen=cur_gen)
         holder.append(state)
@@ -1672,6 +2141,14 @@ class TrackDownloader:
             state.cancel_cb = None
         return _parse_search_entries(data, source_prefix)
 
+    def _ytdlp_cookie_cli_args(self) -> list[str]:
+        args: list[str] = []
+        if self.cookies_file:
+            args += ["--cookies", self.cookies_file]
+        if self.cookies_from_browser:
+            args += ["--cookies-from-browser", self.cookies_from_browser]
+        return args
+
     def _search_cli(
         self,
         track: SpotifyTrack,
@@ -1687,6 +2164,7 @@ class TrackDownloader:
             str(int(round(self.socket_timeout))),
             "--retries",
             str(self.retries),
+            *self._ytdlp_cookie_cli_args(),
             "--dump-single-json",
             "--flat-playlist",
             f"{source_prefix}:{query}",
@@ -2055,7 +2533,12 @@ class TrackDownloader:
         return matches[0], acodec
 
     @staticmethod
-    def _validate_download_info(info: Any, track: SpotifyTrack) -> None:
+    def _validate_download_info(
+        info: Any,
+        track: SpotifyTrack,
+        *,
+        is_soundcloud: bool = False,
+    ) -> None:
         """Reject preview/sample streams and gross duration mismatches from yt-dlp info."""
         if not isinstance(info, dict):
             return
@@ -2068,14 +2551,36 @@ class TrackDownloader:
         if not items:
             items.append(info)
 
+        if str(info.get("policy") or "").strip().upper() == "SNIP":
+            raise DownloadError(
+                "selected audio source is a preview clip",
+                category="preview_only",
+                reason="Only a preview clip is available (rejected)",
+                hint="Skipped preview stream; retry when a full source is available",
+                retryable=False,
+            )
+
         for item in items:
             fmt_id = str(item.get("format_id") or "").casefold()
             fmt_note = str(item.get("format_note") or "").casefold()
-            if "preview" in fmt_id or "preview" in fmt_note:
-                raise DownloadError("selected audio source is a preview clip")
+            fmt_url = str(item.get("url") or "").casefold()
+            manifest_url = str(item.get("manifest_url") or "").casefold()
+            policy = str(item.get("policy") or "").strip().upper()
+            if (
+                "preview" in fmt_id
+                or "preview" in fmt_note
+                or "/preview" in fmt_url
+                or "/preview" in manifest_url
+                or policy == "SNIP"
+            ):
+                raise DownloadError(
+                    "selected audio source is a preview clip",
+                    category="preview_only",
+                    reason="Only a preview clip is available (rejected)",
+                    hint="Skipped preview stream; retry when a full source is available",
+                    retryable=False,
+                )
 
-        if track.duration_ms <= 0:
-            return
         actual_s: float | None = None
         for item in (info, *items):
             raw_dur = item.get("duration")
@@ -2095,11 +2600,23 @@ class TrackDownloader:
                         break
         if actual_s is None:
             return
-        expected_s = track.duration_ms / 1000.0
-        if _duration_mismatch_rejected(expected_s, actual_s):
+        expected_s = track.duration_ms / 1000.0 if track.duration_ms > 0 else 0.0
+        if is_soundcloud and _is_soundcloud_preview_duration(expected_s, actual_s):
+            raise DownloadError(
+                f"selected SoundCloud source is a {actual_s:.0f}s preview clip",
+                category="preview_only",
+                reason="Only a preview clip is available (rejected)",
+                hint="Skipped preview stream; retry when a full source is available",
+                retryable=False,
+            )
+        if expected_s > 0.0 and _duration_mismatch_rejected(expected_s, actual_s):
             raise DownloadError(
                 f"audio source duration {actual_s:.0f}s does not match expected "
-                f"{expected_s:.0f}s"
+                f"{expected_s:.0f}s",
+                category="duration_mismatch",
+                reason="Audio duration does not match track",
+                hint="Skipped mismatched audio; retry later",
+                retryable=False,
             )
 
     def _download_raw_api(
@@ -2139,6 +2656,15 @@ class TrackDownloader:
                 raise DownloadCancelledError("download cancelled") from exc
             if isinstance(exc, Exception):
                 detail = str(exc).strip() or state.logger.last_error or "yt-dlp download failed"
+                if (
+                    _is_soundcloud_source(candidate.source, candidate.url)
+                    and "requested format is not available" in detail.lower()
+                ):
+                    raise DownloadError(
+                        f"SoundCloud preview clip only ({detail})",
+                        category="preview_only",
+                        retryable=False,
+                    ) from exc
                 raise DownloadError(detail) from exc
             raise
         finally:
@@ -2148,7 +2674,11 @@ class TrackDownloader:
         if cancel_cb is not None and cancel_cb():
             raise DownloadCancelledError("download cancelled")
         if track is not None:
-            self._validate_download_info(info, track)
+            self._validate_download_info(
+                info,
+                track,
+                is_soundcloud=_is_soundcloud_source(candidate.source, candidate.url),
+            )
         return self._find_downloaded_file(tempdir, info=info, ydl=state.ydl)
 
     def _download_candidate_api(
@@ -2170,6 +2700,9 @@ class TrackDownloader:
         try:
             raw_path, src_acodec = self._download_raw_api(
                 candidate, tempdir, track=track, cancel_cb=cancel_cb, tracker=tracker
+            )
+            self._validate_downloaded_file(
+                raw_path, track, candidate, cancel_cb=cancel_cb
             )
             cover_path = self._resolve_cover_prefetch(
                 cached_cover, cover_future, tempdir, cancel_cb=cancel_cb
@@ -2264,6 +2797,8 @@ class TrackDownloader:
             str(self.retries),
             "--fragment-retries",
             str(max(3, self.retries)),
+            *self._ytdlp_cookie_cli_args(),
+            *self._ytdlp_js_cli_args(),
             "-f",
             self._format_selector(),
             "-x",
@@ -2293,10 +2828,22 @@ class TrackDownloader:
             if self._returncode(res) != 0:
                 err = self._stderr(res).strip().splitlines()
                 detail = err[-1] if err else "yt-dlp download failed"
+                if (
+                    _is_soundcloud_source(candidate.source, candidate.url)
+                    and "requested format is not available" in detail.lower()
+                ):
+                    raise DownloadError(
+                        f"SoundCloud preview clip only ({detail})",
+                        category="preview_only",
+                        retryable=False,
+                    )
                 raise DownloadError(detail)
 
             raw_path, _ = self._find_downloaded_file(
                 tempdir, prefer_ext=self.audio_format
+            )
+            self._validate_downloaded_file(
+                raw_path, track, candidate, cancel_cb=cancel_cb
             )
             cover_path = self._resolve_cover_prefetch(
                 cached_cover, cover_future, tempdir, cancel_cb=cancel_cb
@@ -2446,7 +2993,7 @@ class TrackDownloader:
 
         tempdir = tempfile.mkdtemp(prefix=".mp3play-", dir=self.music_dir)
         try:
-            max_transient_attempts = 2 if self.retries > 0 else 1
+            max_transient_attempts = 1 + min(3, self.retries)
             fatal_abort = False
             for source_prefix in ("ytsearch5", "scsearch3"):
                 if fatal_abort:
@@ -2469,11 +3016,21 @@ class TrackDownloader:
                             tracker.emit(
                                 "searching",
                                 2.0,
-                                detail=f"Searching {label}…",
+                                detail=(
+                                    f"Searching {label}…"
+                                    if s_attempt == 0
+                                    else f"Retrying {label} search ({s_attempt + 1}/{max_transient_attempts})…"
+                                ),
                                 force=True,
                             )
                         if progress_cb is not None:
-                            progress_cb(f"Searching {label} for {track.title}…")
+                            if s_attempt == 0:
+                                progress_cb(f"Searching {label} for {track.title}…")
+                            else:
+                                progress_cb(
+                                    f"Retrying {label} search for {track.title} "
+                                    f"(attempt {s_attempt + 1}/{max_transient_attempts})…"
+                                )
                         candidates = self._search(
                             track, source_prefix, cancel_cb=cancel_cb
                         )
@@ -2518,9 +3075,11 @@ class TrackDownloader:
                     failure_infos.append(classify_download_error(no_match_msg))
                     continue
 
+                source_blocked = False
                 for c_idx, cand in enumerate(ranked):
-                    if fatal_abort:
+                    if fatal_abort or source_blocked:
                         break
+                    has_more_candidates = (c_idx + 1) < len(ranked)
                     for d_attempt in range(max_transient_attempts):
                         if cancel_cb is not None and cancel_cb():
                             raise DownloadCancelledError("download cancelled")
@@ -2530,21 +3089,32 @@ class TrackDownloader:
                             total_attempts += 1
                         try:
                             if tracker is not None:
+                                if d_attempt > 0:
+                                    det = (
+                                        f"Retrying {label} "
+                                        f"({d_attempt + 1}/{max_transient_attempts})…"
+                                    )
+                                elif c_idx == 0:
+                                    det = f"Found on {label}"
+                                else:
+                                    det = f"Trying alternate #{c_idx + 1} on {label}"
                                 tracker.emit(
                                     "searching",
                                     5.0,
-                                    detail=(
-                                        f"Found on {label}"
-                                        if c_idx == 0
-                                        else f"Trying alternate #{c_idx + 1} on {label}"
-                                    ),
+                                    detail=det,
                                     force=True,
                                 )
                             if progress_cb is not None:
-                                suffix = f" (alt #{c_idx + 1})" if c_idx > 0 else ""
-                                progress_cb(
-                                    f"Downloading {track.artist} - {track.title}{suffix}…"
-                                )
+                                if d_attempt > 0:
+                                    progress_cb(
+                                        f"Retrying {track.artist} - {track.title} "
+                                        f"(attempt {d_attempt + 1}/{max_transient_attempts})…"
+                                    )
+                                else:
+                                    suffix = f" (alt #{c_idx + 1})" if c_idx > 0 else ""
+                                    progress_cb(
+                                        f"Downloading {track.artist} - {track.title}{suffix}…"
+                                    )
                             return self._download_candidate(
                                 track,
                                 cand,
@@ -2560,8 +3130,27 @@ class TrackDownloader:
                                 raise DownloadCancelledError("download cancelled") from exc
                             info = classify_download_error(exc)
                             self._clear_tempdir(tempdir)
-                            # On video-specific errors, skip repeating the same URL and try next candidate immediately.
+                            # On bot checks, stop hammering additional URLs on the same source.
+                            if info.category == "bot_check":
+                                errors.append(f"{source_prefix}[#{c_idx + 1}]: {exc}")
+                                failure_infos.append(info)
+                                source_blocked = True
+                                break
+                            # On video-specific errors, try next candidate immediately without sleep.
+                            # For HTTP 403 on the final candidate, allow transient backoff retry.
                             if info.category in _CANDIDATE_FALLBACK_CATEGORIES:
+                                if (
+                                    info.category == "forbidden"
+                                    and not has_more_candidates
+                                    and d_attempt + 1 < max_transient_attempts
+                                ):
+                                    import random
+
+                                    _cancellable_sleep(
+                                        random.uniform(0.4, 1.0) * (d_attempt + 1),
+                                        cancel_cb=cancel_cb,
+                                    )
+                                    continue
                                 errors.append(f"{source_prefix}[#{c_idx + 1}]: {exc}")
                                 failure_infos.append(info)
                                 break
@@ -2589,12 +3178,15 @@ class TrackDownloader:
 
             shutil.rmtree(tempdir, ignore_errors=True)
 
-        # Pick the most informative diagnosis (prefer specific/retryable failure over secondary no_match).
+        # Pick the most informative diagnosis (prefer primary/retryable failure over secondary fallback rejection).
         best_info: DownloadFailureInfo | None = None
         for fi in failure_infos:
             if best_info is None:
                 best_info = fi
-            elif best_info.category == "no_match" and fi.category != "no_match":
+            elif (
+                best_info.category in _SECONDARY_FAILURE_CATEGORIES
+                and fi.category not in _SECONDARY_FAILURE_CATEGORIES
+            ):
                 best_info = fi
             elif not best_info.retryable and fi.retryable:
                 best_info = fi

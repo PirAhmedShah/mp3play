@@ -80,13 +80,17 @@ def _reference_score_candidate(track: SpotifyTrack, candidate: SearchCandidate) 
             rf"\b{re.escape(marker)}\b", exp_low
         ):
             return -1.0
-    if track.duration_ms > 0 and candidate.duration_secs > 0:
-        expected_s = track.duration_ms / 1000.0
-        tolerance = expected_s * 0.4
-        if tolerance < 45.0:
-            tolerance = 45.0
-        if abs(candidate.duration_secs - expected_s) > tolerance:
+    if candidate.duration_secs > 0:
+        is_sc = candidate.source.lower().startswith("scsearch") or "soundcloud.com" in candidate.url.lower()
+        expected_s = track.duration_ms / 1000.0 if track.duration_ms > 0 else 0.0
+        if is_sc and candidate.duration_secs <= 35.0 and (expected_s <= 0.0 or expected_s > 40.0):
             return -1.0
+        if expected_s > 0.0:
+            tolerance = expected_s * 0.22
+            if tolerance < 25.0:
+                tolerance = 25.0
+            if abs(candidate.duration_secs - expected_s) > tolerance:
+                return -1.0
     seq = difflib.SequenceMatcher(None, exp_title, cand_title).ratio()
     exp_t_words = tuple(w for w in canonical_title(track.title).split() if w)
     title_cov = (
@@ -105,6 +109,8 @@ def _reference_score_candidate(track: SpotifyTrack, candidate: SearchCandidate) 
     )
     artist_seq = difflib.SequenceMatcher(None, exp_artist.casefold(), cand_all).ratio()
     artist_score = max(artist_cov, min(1.0, artist_seq * 1.15))
+    if exp_a_words and artist_score < 0.25:
+        return -1.0
     duration_score = 0.6
     if track.duration_ms > 0 and candidate.duration_secs > 0:
         diff = abs(candidate.duration_secs - track.duration_ms / 1000.0)
@@ -704,6 +710,8 @@ class TestRobustFailureHandlingAndRetry(unittest.TestCase):
             ("yt-dlp is not installed", "missing_dependency", False),
             ("OSError: [Errno 28] No space left on device", "disk_error", False),
             ("ytsearch5: no good match", "no_match", False),
+            ("selected SoundCloud source is a 30s preview clip", "preview_only", False),
+            ("downloaded audio duration 30s does not match expected 230s", "duration_mismatch", False),
             ("some bizarre message", "unknown", True),
         ]
         for raw, exp_cat, exp_retry in cases:
@@ -843,6 +851,269 @@ class TestRobustFailureHandlingAndRetry(unittest.TestCase):
                 [it.status for it in merged.items],
                 ["downloaded", "downloaded", "failed", "downloaded"],
             )
+
+    def test_strict_soundcloud_preview_wrong_artist_and_ffprobe_guard(self) -> None:
+        """SoundCloud 30s previews (even with unknown/short duration), wrong artists, and disguised files are rejected."""
+        # 1) SoundCloud 30s preview rejected even when Spotify duration_ms == 0 or track is 60s
+        short_tr = SpotifyTrack("s1", "Interlude", ("The Weeknd",), duration_ms=60_000)
+        nodur_tr = SpotifyTrack("s2", "Starboy", ("The Weeknd",), duration_ms=0)
+        sc_preview = SearchCandidate(
+            url="https://soundcloud.com/theweeknd/starboy-1",
+            title="The Weeknd - Interlude",
+            uploader="The Weeknd",
+            duration_secs=30.0,
+            source="scsearch3",
+        )
+        self.assertLess(score_candidate(short_tr, sc_preview), 0.0)
+        sc_preview_nodur = SearchCandidate(
+            url="https://soundcloud.com/theweeknd/starboy-1",
+            title="Starboy",
+            uploader="The Weeknd",
+            duration_secs=29.8,
+            source="scsearch3",
+        )
+        self.assertLess(score_candidate(nodur_tr, sc_preview_nodur), 0.0)
+
+        # 2) Same-title song by completely different artist is rejected
+        weeknd_tr = SpotifyTrack("s3", "Six Feet Under", ("The Weeknd",), duration_ms=237_600)
+        billie_cand = SearchCandidate(
+            url="https://soundcloud.com/billieeilish/six-feet-under",
+            title="Six Feet Under",
+            uploader="Billie Eilish",
+            duration_secs=195.0,
+            source="scsearch3",
+        )
+        self.assertLess(score_candidate(weeknd_tr, billie_cand), 0.0)
+
+        # 3) Post-download ffprobe duration validation rejects disguised 30s SoundCloud file
+        with tempfile.TemporaryDirectory() as td:
+            dl = TrackDownloader(td)
+            cand = SearchCandidate(
+                url="https://soundcloud.com/theweeknd/starboy-1",
+                title="The Weeknd - Starboy",
+                uploader="The Weeknd",
+                duration_secs=230.0,
+                source="scsearch3",
+            )
+            with mock.patch.object(dl, "_probe_audio_duration", return_value=29.8):
+                with self.assertRaises(DownloadError) as ctx:
+                    dl._validate_downloaded_file(
+                        os.path.join(td, "fake.mp3"),
+                        SpotifyTrack("s4", "Starboy", ("The Weeknd",), duration_ms=230_000),
+                        cand,
+                    )
+            self.assertEqual(ctx.exception.category, "preview_only")
+
+    def test_retries_honored_with_progress_and_bot_check_stops_hammering(self) -> None:
+        """retries=2 performs 3 attempts on transient 429 and emits retry progress; bot_check stops hammering YT."""
+        with tempfile.TemporaryDirectory() as td:
+            music = Path(td) / "Music"
+            music.mkdir()
+            attempts = [0]
+            messages: list[str] = []
+
+            def runner_429(cmd, _timeout):
+                if "--dump-single-json" in cmd:
+                    attempts[0] += 1
+                    if attempts[0] < 3:
+                        return SimpleNamespace(
+                            returncode=1, stdout="", stderr="ERROR: HTTP Error 429: Too Many Requests"
+                        )
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "entries": [
+                                {"id": "ok1", "title": "Act - Song", "channel": "Act", "duration": 200}
+                            ]
+                        }),
+                        stderr="",
+                    )
+                if cmd[0] == "/fake/ffmpeg":
+                    Path(cmd[-1]).write_bytes(b"ok-mp3")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                out_tpl = cmd[cmd.index("-o") + 1]
+                Path(out_tpl.replace("%(ext)s", "mp3")).write_bytes(b"raw")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch("mp3play.downloader._cancellable_sleep") as sleep_mock:
+                with TrackDownloader(
+                    music,
+                    yt_dlp_cmd=["yt-dlp"],
+                    ffmpeg_bin="/fake/ffmpeg",
+                    runner=runner_429,
+                    retries=2,
+                    use_python_api=False,
+                ) as dl:
+                    out = dl.download(
+                        SpotifyTrack("r1", "Song", ("Act",), duration_ms=200_000),
+                        progress_cb=messages.append,
+                    )
+            self.assertTrue(Path(out).is_file())
+            self.assertEqual(attempts[0], 3)
+            self.assertEqual(sleep_mock.call_count, 2)
+            self.assertTrue(any("Retrying" in m and "2/3" in m for m in messages))
+            self.assertTrue(any("Retrying" in m and "3/3" in m for m in messages))
+
+            # bot_check should NOT hammer candidates #2 and #3 on YouTube
+            yt_dl_urls: list[str] = []
+
+            def runner_bot(cmd, _timeout):
+                if "--dump-single-json" in cmd:
+                    if cmd[-1].startswith("ytsearch5:"):
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps({
+                                "entries": [
+                                    {"id": "yt1", "title": "Act - Song", "channel": "Act", "duration": 200},
+                                    {"id": "yt2", "title": "Act - Song (Audio)", "channel": "Act", "duration": 200},
+                                    {"id": "yt3", "title": "Act - Song (Lyrics)", "channel": "Act", "duration": 200},
+                                ]
+                            }),
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"entries": []}), stderr="")
+                yt_dl_urls.append(cmd[-1])
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: [youtube] yt1: Sign in to confirm you're not a bot",
+                )
+
+            with TrackDownloader(
+                music,
+                yt_dlp_cmd=["yt-dlp"],
+                ffmpeg_bin="/fake/ffmpeg",
+                runner=runner_bot,
+                retries=2,
+                use_python_api=False,
+            ) as dl:
+                res = dl.download_with_result(
+                    SpotifyTrack("b1", "Song", ("Act",), duration_ms=200_000)
+                )
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.category, "bot_check")
+            self.assertEqual(len(yt_dl_urls), 1)
+
+    def test_opt_in_cookies_flags_forwarded_to_ytdlp(self) -> None:
+        """User-configured cookies_from_browser / cookies_file flow to yt-dlp CLI and API opts."""
+        with tempfile.TemporaryDirectory() as td:
+            dl = TrackDownloader(
+                td,
+                cookies_from_browser="firefox:work",
+                cookies_file="~/cookies.txt",
+            )
+            cli_args = dl._ytdlp_cookie_cli_args()
+            self.assertIn("--cookies-from-browser", cli_args)
+            self.assertIn("firefox:work", cli_args)
+            self.assertIn("--cookies", cli_args)
+            self.assertIn(os.path.expanduser("~/cookies.txt"), cli_args)
+
+    def test_chromium_profile_display_name_resolution_and_auth_error(self) -> None:
+        """Chrome display names like chrome:addax3 resolve to folder names like Profile 2."""
+        from mp3play.downloader import (
+            classify_download_error,
+            parse_browser_cookie_spec,
+            resolve_browser_cookie_spec,
+        )
+
+        self.assertEqual(
+            parse_browser_cookie_spec("chrome+gnomekeyring:Profile 2"),
+            ("chrome", "Profile 2", "GNOMEKEYRING", None),
+        )
+        self.assertEqual(
+            parse_browser_cookie_spec("firefox:work::Personal"),
+            ("firefox", "work", None, "Personal"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            chrome_dir = home / ".config" / "google-chrome"
+            (chrome_dir / "Default").mkdir(parents=True)
+            (chrome_dir / "Profile 2").mkdir(parents=True)
+            (chrome_dir / "Local State").write_text(
+                json.dumps(
+                    {
+                        "profile": {
+                            "info_cache": {
+                                "Default": {"name": "Your Chrome"},
+                                "Profile 2": {"name": "Addax3"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            norm, tup, note = resolve_browser_cookie_spec(
+                "chrome:addax3", home_dir=str(home)
+            )
+            self.assertEqual(norm, "chrome:Profile 2")
+            self.assertEqual(tup, ("chrome", "Profile 2", None, None))
+            self.assertIsNotNone(note)
+            self.assertIn("Profile 2", note or "")
+
+            # Exact folder name stays unchanged
+            norm2, tup2, note2 = resolve_browser_cookie_spec(
+                "chrome:Profile 2", home_dir=str(home)
+            )
+            self.assertEqual(norm2, "chrome:Profile 2")
+            self.assertEqual(tup2, ("chrome", "Profile 2", None, None))
+            self.assertIsNone(note2)
+
+            # Missing cookie DB or secretstorage classifies as non-retryable auth_error
+            err_msg = 'search failed: ERROR: could not find chrome cookies database in "/tmp/nope"'
+            info = classify_download_error(err_msg)
+            self.assertEqual(info.category, "auth_error")
+            self.assertFalse(info.retryable)
+
+            ss_info = classify_download_error(
+                "ERROR: secretstorage not available as the `secretstorage` module is not installed"
+            )
+            self.assertEqual(ss_info.category, "auth_error")
+            self.assertFalse(ss_info.retryable)
+            self.assertIn("secretstorage", ss_info.hint)
+
+            # YouTube "Requested format is not available" must NOT be mislabeled as preview_only
+            fmt_info = classify_download_error(
+                "ERROR: [youtube] sK-T-cmznY8: Requested format is not available"
+            )
+            self.assertEqual(fmt_info.category, "format_unavailable")
+            self.assertNotEqual(fmt_info.category, "preview_only")
+
+            # JS runtime detection picks up installed runtimes (e.g. node)
+            with TrackDownloader(
+                home / "music",
+                which_fn=lambda name: "/usr/bin/node" if name == "node" else None,
+            ) as dl_js:
+                self.assertEqual(
+                    dl_js._detect_js_runtimes(),
+                    {"node": {"path": "/usr/bin/node"}},
+                )
+
+            calls: list[list[str]] = []
+
+            def runner_cookie_fail(cmd, _timeout):
+                calls.append(list(cmd))
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr='ERROR: could not find chrome cookies database in "/tmp/nope"',
+                )
+
+            with TrackDownloader(
+                home / "music",
+                yt_dlp_cmd=["yt-dlp"],
+                ffmpeg_bin="/fake/ffmpeg",
+                runner=runner_cookie_fail,
+                retries=2,
+                use_python_api=False,
+            ) as dl:
+                res = dl.download_with_result(
+                    SpotifyTrack("a1", "Song", ("Act",), duration_ms=200_000)
+                )
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.category, "auth_error")
+            # Fatal local auth error aborts immediately (no retry, no SoundCloud fallback)
+            self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

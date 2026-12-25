@@ -4,8 +4,10 @@
 
 ## Requirements
 
-- `ffmpeg` on `PATH`
+- `ffmpeg` (and `ffprobe`) on `PATH`
 - `yt-dlp` installed (`pip install yt-dlp` or `pip install 'mp3play[download]'`)
+- A JavaScript runtime on `PATH` (`node`, `deno`, `bun`, or `qjs`) for YouTube signature/challenge solving (`mp3play` auto-detects installed runtimes and enables `ejs:github` when `yt-dlp-ejs` is not installed locally)
+- On Linux, if using Chrome/Chromium browser cookies (`--cookies-from-browser chrome`), install `secretstorage` (`sudo apt install python3-secretstorage` or `pip install secretstorage`) so `yt-dlp` can decrypt the OS keyring (Firefox and `cookies.txt` do not require `secretstorage`)
 
 Optional Spotify Web API credentials give reliable pagination and full album/playlist access:
 
@@ -29,9 +31,16 @@ Without credentials mp3play uses Spotify's public embed metadata as a best-effor
 # Download missing tracks into ~/Music in parallel (default: 4 workers) and play in exact playlist order
 mp3play "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
 
-# Tune parallel download concurrency (1-12 workers)
-mp3play -j 6 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
-mp3play --download-workers 8 "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
+# Tune parallel download concurrency (1-32 workers; 2-6 recommended)
+mp3play -j 4 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+mp3play --download-workers 6 "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
+
+# Authenticate YouTube / Spotify and persist to config.json (0o600)
+mp3play --auth-status
+mp3play --cookies-from-browser firefox -j 4 --save-auth
+mp3play --cookies ~/youtube-cookies.txt --save-auth
+mp3play --spotify-client-id <id> --spotify-client-secret <secret> --save-auth
+mp3play --auth-clear youtube
 
 # Single track or full album
 mp3play "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
@@ -52,12 +61,14 @@ Spotify links can be mixed with ordinary files, directories, and `.m3u8`/`.pls` 
 2. Press `S` to open the Spotify import modal.
 3. Paste a Spotify track, album, or playlist URL/URI via terminal paste (`Ctrl+Shift+V` / middle-click) or `Ctrl+V` (uses `wl-paste`/`xclip`/`xsel` when available). The modal validates the link live as you edit, displays your active library directory and download mode, and supports full cursor/word editing (`Ctrl-U`, `Ctrl-W`, `Ctrl-K`, `Alt+←/→`).
 4. Press `Enter` to start importing in the background (playback continues uninterrupted; press `Esc` at any time to cancel).
-5. When ready, inspect the scrollable preview list (`↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G`) showing `[LOCAL]`, `[NEW]`, `[MISS]`, and `[FAIL]` status tags, then choose:
+5. When ready, inspect the scrollable preview list (`↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G`) showing `[LOCAL]`, `[NEW]`, `[MISS]`, and `[FAIL]` status tags (selecting a `[FAIL]` row displays the full reason/hint), then choose:
    - `r` — replace the active playlist with the resolved tracks in Spotify order and start track 1.
    - `a` — append resolved tracks to the end of the current playlist (playback continues if already playing).
+   - `f` — retry failed tracks and merge recovered songs back into playlist order.
+   - `i` — inspect detailed failure reasons and hints.
    - `Esc` or `q` — cancel and leave the current playlist untouched.
 
-If the active playlist was empty, `a` also starts playback. Failed or unavailable tracks are reported and skipped; an empty result displays the error details in the modal and leaves the current playlist untouched.
+If the active playlist was empty, `a` also starts playback. If all tracks fail, the modal shows the failure reasons and lets you press `Ctrl-R` to retry failed downloads immediately.
 
 ## NORMAL-mode commands
 
@@ -73,9 +84,16 @@ Aliases: `sp`, `spot` (all support `Tab` completion).
 | `add <spotify-url>` | Append a Spotify link (can be mixed with local paths) |
 | `spotify dir [path]` | Show or change the active local library directory for this session |
 | `spotify download [on\|off\|toggle]` | Toggle downloading missing tracks vs local-only matching (`--no-download`) |
-| `spotify workers [1-12]` | Show or update parallel download worker count (clamped `1-12`, persisted to config) |
-| `spotify status` | Show current import state, `music_dir`, download mode/format, worker count, and metadata backend |
+| `spotify workers [1-32]` | Show or update parallel download worker count (clamped `1-32`, persisted to config; `2-6` recommended) |
+| `spotify status` | Show current import state, `music_dir`, download mode/format, worker count, metadata backend, and YouTube auth |
 | `spotify cancel` | Cancel an in-progress or pending Spotify import |
+| `spotify failed` | Inspect failed download reasons, hints, and retry options |
+| `spotify retry [all\|retryable]` | Retry failed tracks from the last import and merge recovered songs in playlist order |
+| `auth` / `auth status` | Show YouTube (yt-dlp) & Spotify Web API authentication status (also `spotify auth`) |
+| `auth browser <name[:profile]>` | Persist yt-dlp browser cookie source (e.g. `firefox`, `chrome`, `chrome:Profile 2`, or Chrome profile display name) |
+| `auth cookies <path>` | Persist yt-dlp Netscape `cookies.txt` path |
+| `auth spotify <id> <secret>` | Persist Spotify Web API credentials to `config.json` (`0o600`; secret redacted from history) |
+| `auth clear [target]` | Clear & persist auth settings (`all`, `youtube`, `browser`, `cookies`, or `spotify`) |
 
 ## How matching works
 
@@ -97,14 +115,21 @@ The library index scans only direct audio files in `~/Music/` (subdirectories ar
 
 Downloaded files are written flat into `~/Music/` as `<Artist> - <Title>.<ext>` (collision-safe suffix if needed), with title/artist/album/cover tags and the canonical key in metadata.
 
-## Parallel downloads & configuration
+## Parallel downloads, preview guards & configuration
 
-Missing tracks are deduplicated by canonical song key before downloading and fetched concurrently across a bounded worker pool (`1-12`, default `4`) while preserving exact Spotify playlist order. Repeated entries in a playlist (or across multiple URLs in one command) are downloaded only once. Cancelling an import (`Esc` or `spotify cancel`) stops queued and active downloads while keeping any already-completed files registered in the library cache.
+Missing tracks are deduplicated by canonical song key before downloading and fetched concurrently across a bounded worker pool (`1-32`, default `4`; `2-6` recommended to avoid YouTube bot checks) while preserving exact Spotify playlist order. Repeated entries in a playlist (or across multiple URLs in one command) are downloaded only once. Cancelling an import (`Esc` or `spotify cancel`) stops queued and active downloads while keeping any already-completed files registered in the library cache.
+
+Downloaded candidates are validated against four guards so SoundCloud 30s Go+ previews and wrong uploads are never accepted:
+
+1. Search-candidate filtering rejects SoundCloud `<= 35s` clips, mismatched durations, and unrelated artists.
+2. `yt-dlp` format selectors exclude `preview` streams.
+3. Extracted metadata rejects SoundCloud `SNIP` / `/preview` URLs and short durations.
+4. Post-download `ffprobe` duration verification confirms the real audio file matches the expected Spotify track length before tagging and placement.
 
 Concurrency precedence (highest to lowest):
 
 1. CLI flag: `-j N` / `--jobs N` / `--download-workers N` (or `spotify workers N` inside the player)
-2. Environment variable: `MP3PLAY_DOWNLOAD_WORKERS=6`
+2. Environment variable: `MP3PLAY_DOWNLOAD_WORKERS=4`
 3. Config file (`download_workers`)
 4. Built-in default (`4`)
 
@@ -115,15 +140,20 @@ Concurrency precedence (highest to lowest):
   "download_quality": "320",
   "download_workers": 4,
   "spotify_client_id": "",
-  "spotify_client_secret": ""
+  "spotify_client_secret": "",
+  "ytdlp_cookies_from_browser": "",
+  "ytdlp_cookies_file": ""
 }
 ```
 
-`download_format` supports `mp3`, `m4a`, `opus`, `flac`. Quality accepts `128`, `192`, `256`, `320`, or `0` (best VBR for yt-dlp; `flac` always uses lossless quality `0`). `download_workers` accepts integers `1-12` (values above `12` are clamped to `12` to reduce YouTube rate-limiting risk).
+`download_format` supports `mp3`, `m4a`, `opus`, `flac`. Quality accepts `128`, `192`, `256`, `320`, or `0` (best VBR for yt-dlp; `flac` always uses lossless quality `0`). `download_workers` accepts integers `1-32` (`2-6` recommended to avoid YouTube rate-limiting or bot checks).
 
 ## Troubleshooting
 
 - **`yt-dlp is not installed`**: `pip install yt-dlp` (or install the package extra).
 - **`ffmpeg is required`**: install `ffmpeg` via your package manager.
-- **Spotify embed fails / playlist truncated**: configure `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`.
+- **YouTube bot check triggered**: lower workers (`spotify workers 3` or `-j 3 --save-auth`) and authenticate with `auth browser firefox` / `auth browser chrome:<profile>` / `auth cookies <cookies.txt>`.
+- **Chrome profile not found / `secretstorage not available` on Linux**: Chrome profile display names (like `chrome:Addax3`) auto-resolve to their folder name (`chrome:Profile 2`) via Chrome's `Local State`. For GNOME Keyring decryption on Linux, install `python3-secretstorage` (`sudo apt install python3-secretstorage` or `pip install secretstorage`), or switch to `auth cookies <cookies.txt>` / `auth browser firefox`.
+- **No downloadable audio format available (YouTube EJS)**: ensure `node` or `deno` is on `PATH` and update `yt-dlp` (`pip install -U yt-dlp yt-dlp-ejs`).
+- **Spotify embed fails / playlist truncated**: configure `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` (or run `auth spotify <id> <secret>`).
 - **Song downloaded twice**: ensure the existing file's title/artist tags (or `Artist - Title` filename) match the Spotify title/artist after loose normalization; run without `--no-download` only after checking the file is directly inside `~/Music/` (nested folders are intentionally not indexed for dedupe).

@@ -1847,8 +1847,214 @@ class MP3PlayApp:
             self.input_handler.set_mode(PlayerMode.SPOTIFY, self)
         self.start_spotify_import(url, action=action)
 
+    def _save_config_quiet(self) -> None:
+        try:
+            self.config_manager.save(self.config)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _mask_secret(value: str) -> str:
+        s = value.strip()
+        if not s:
+            return ""
+        if len(s) <= 6:
+            return "*" * len(s)
+        return f"{s[:4]}…{s[-2:]}"
+
+    def _auth_status_summary(self) -> dict[str, Any]:
+        env_browser = os.environ.get("MP3PLAY_COOKIES_FROM_BROWSER", "").strip()
+        cfg_browser = str(getattr(self.config, "ytdlp_cookies_from_browser", "") or "").strip()
+        env_cookies = os.environ.get("MP3PLAY_COOKIES", "").strip()
+        cfg_cookies = str(getattr(self.config, "ytdlp_cookies_file", "") or "").strip()
+
+        yt_browser = env_browser or cfg_browser
+        yt_browser_src = "env" if env_browser else ("config" if cfg_browser else "")
+        yt_cookies = env_cookies or cfg_cookies
+        yt_cookies_src = "env" if env_cookies else ("config" if cfg_cookies else "")
+        yt_cookies_expanded = os.path.expanduser(yt_cookies) if yt_cookies else ""
+        yt_cookies_exists = bool(yt_cookies_expanded and os.path.isfile(yt_cookies_expanded))
+
+        env_cid = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
+        env_csec = os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
+        cfg_cid = str(getattr(self.config, "spotify_client_id", "") or "").strip()
+        cfg_csec = str(getattr(self.config, "spotify_client_secret", "") or "").strip()
+
+        sp_cid = env_cid or cfg_cid
+        sp_csec = env_csec or cfg_csec
+        sp_src = (
+            "env"
+            if (env_cid and env_csec)
+            else ("config" if (cfg_cid and cfg_csec) else "")
+        )
+        sp_ok = bool(sp_cid and sp_csec)
+
+        yt_parts: list[str] = []
+        if yt_browser:
+            b_disp = yt_browser
+            try:
+                from .downloader import (
+                    list_chromium_profiles,
+                    resolve_browser_cookie_spec,
+                )
+
+                norm_b, (b_name, b_prof, _kr, _ct), note = resolve_browser_cookie_spec(
+                    yt_browser
+                )
+                if note:
+                    b_disp = f"{yt_browser} -> {norm_b}"
+                elif b_prof:
+                    for folder, disp in list_chromium_profiles(b_name):
+                        if folder == b_prof and disp:
+                            b_disp = f"{yt_browser} ({disp})"
+                            break
+            except Exception:
+                pass
+            yt_parts.append(f"browser:{b_disp} ({yt_browser_src})")
+        if yt_cookies:
+            flag = "ok" if yt_cookies_exists else "missing!"
+            yt_parts.append(f"file:{yt_cookies} ({yt_cookies_src}, {flag})")
+        yt_label = ", ".join(yt_parts) if yt_parts else "unauthenticated"
+
+        if sp_ok:
+            sp_label = f"Web API ({self._mask_secret(sp_cid)}, {sp_src or 'mixed'})"
+        elif sp_cid or sp_csec:
+            sp_label = "incomplete (need both client_id and client_secret)"
+        else:
+            sp_label = "public embed (unauthenticated)"
+
+        return {
+            "yt_authenticated": bool(yt_browser or yt_cookies_exists),
+            "yt_label": yt_label,
+            "yt_browser": yt_browser,
+            "yt_cookies": yt_cookies,
+            "yt_cookies_exists": yt_cookies_exists,
+            "sp_authenticated": sp_ok,
+            "sp_label": sp_label,
+            "workers": self._download_workers,
+            "config_path": str(self.xdg_paths.config_file),
+        }
+
+    def show_auth_status(self) -> None:
+        """Display YouTube (yt-dlp) and Spotify Web API authentication status."""
+        info = self._auth_status_summary()
+        workers = info["workers"]
+        worker_warn = " ⚠ high" if workers > 8 else ""
+        if self._is_dashboard_tty():
+            self.say(
+                f"Auth · YT: {info['yt_label']} · Spotify: {info['sp_label']} · "
+                f"workers: {workers}{worker_warn}",
+                "ok" if info["yt_authenticated"] else "info",
+            )
+            return
+        lines = [
+            "Authentication Status:",
+            f"  youtube    : {info['yt_label']}",
+            f"  spotify    : {info['sp_label']}",
+            f"  workers    : {workers}{worker_warn}",
+            f"  config     : {info['config_path']}",
+            "  commands   : auth browser <firefox|chrome|...> | auth cookies <file> | auth spotify <id> <secret> | auth clear [target]",
+        ]
+        self.print_block("\n".join(lines))
+
+    _SUPPORTED_COOKIE_BROWSERS = frozenset(
+        ("brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale")
+    )
+
+    def set_youtube_auth_browser(self, browser: str | None) -> None:
+        """Persist yt-dlp browser cookie source (e.g. 'firefox' or 'chrome:Profile 2')."""
+        raw = str(browser or "").strip()
+        if not raw or raw.lower() in ("off", "none", "clear"):
+            with self._spotify_lock:
+                self.config.ytdlp_cookies_from_browser = ""
+            self._save_config_quiet()
+            self.say("YouTube browser cookie auth cleared and saved", "ok")
+            return
+        from .downloader import (
+            chromium_browser_data_dir,
+            list_chromium_profiles,
+            resolve_browser_cookie_spec,
+        )
+
+        normalized, (base_browser, prof, _kr, _ct), note = resolve_browser_cookie_spec(
+            raw
+        )
+        if prof and not note:
+            data_dir = chromium_browser_data_dir(base_browser)
+            if data_dir and os.path.isdir(data_dir):
+                expanded = os.path.expanduser(prof)
+                if not os.path.isdir(expanded) and not os.path.isdir(
+                    os.path.join(data_dir, prof)
+                ):
+                    avail = list_chromium_profiles(base_browser)
+                    if avail:
+                        choices = ", ".join(
+                            f"{f} ({d})" if d else f for f, d in avail
+                        )
+                        raise ValueError(
+                            f"{base_browser} profile '{prof}' not found "
+                            f"(available: {choices})"
+                        )
+        with self._spotify_lock:
+            self.config.ytdlp_cookies_from_browser = normalized
+        self._save_config_quiet()
+        suffix = f" — {note}" if note else ""
+        self.say(
+            f"YouTube auth persisted: browser cookies ({normalized}){suffix}",
+            "ok",
+        )
+
+    def set_youtube_auth_cookies(self, path: str | None) -> None:
+        """Persist yt-dlp Netscape cookies.txt file path."""
+        raw = str(path or "").strip()
+        if not raw or raw.lower() in ("off", "none", "clear"):
+            with self._spotify_lock:
+                self.config.ytdlp_cookies_file = ""
+            self._save_config_quiet()
+            self.say("YouTube cookie file auth cleared and saved", "ok")
+            return
+        expanded = os.path.abspath(os.path.expanduser(raw))
+        if not os.path.isfile(expanded):
+            raise ValueError(f"cookie file not found: {expanded}")
+        with self._spotify_lock:
+            self.config.ytdlp_cookies_file = expanded
+        self._save_config_quiet()
+        self.say(f"YouTube auth persisted: cookies file ({expanded})", "ok")
+
+    def set_spotify_auth(self, client_id: str, client_secret: str) -> None:
+        """Persist Spotify Web API client_id and client_secret to config (0o600)."""
+        cid = str(client_id or "").strip()
+        csec = str(client_secret or "").strip()
+        if not cid or not csec:
+            raise ValueError("usage: auth spotify <client_id> <client_secret>")
+        with self._spotify_lock:
+            self.config.spotify_client_id = cid
+            self.config.spotify_client_secret = csec
+        self._save_config_quiet()
+        self.say(
+            f"Spotify Web API auth persisted ({self._mask_secret(cid)})",
+            "ok",
+        )
+
+    def clear_auth(self, target: str = "all") -> None:
+        """Clear and persist YouTube and/or Spotify authentication settings."""
+        kind = str(target or "all").strip().lower()
+        if kind not in ("all", "youtube", "yt", "browser", "cookies", "spotify", "sp"):
+            raise ValueError("usage: auth clear [all|youtube|browser|cookies|spotify]")
+        with self._spotify_lock:
+            if kind in ("all", "youtube", "yt", "browser"):
+                self.config.ytdlp_cookies_from_browser = ""
+            if kind in ("all", "youtube", "yt", "cookies"):
+                self.config.ytdlp_cookies_file = ""
+            if kind in ("all", "spotify", "sp"):
+                self.config.spotify_client_id = ""
+                self.config.spotify_client_secret = ""
+        self._save_config_quiet()
+        label = {"yt": "youtube", "sp": "spotify"}.get(kind, kind)
+        self.say(f"Cleared and saved {label} auth settings", "ok")
+
     def show_spotify_status(self) -> None:
-        """Display Spotify importer state, library path, and download settings."""
+        """Display Spotify importer state, library path, auth, and download settings."""
         with self._spotify_lock:
             phase = self._spotify_phase
             progress = self._spotify_progress_text
@@ -1857,14 +2063,9 @@ class MP3PlayApp:
             mode_disp = self._format_spotify_mode_display()
             dl_enabled = self._spotify_download_missing
             workers = self._download_workers
-        has_api = bool(
-            (self.config.spotify_client_id or os.environ.get("SPOTIFY_CLIENT_ID", "").strip())
-            and (
-                self.config.spotify_client_secret
-                or os.environ.get("SPOTIFY_CLIENT_SECRET", "").strip()
-            )
-        )
-        resolver_label = "Web API" if has_api else "public embed"
+        auth_info = self._auth_status_summary()
+        resolver_label = "Web API" if auth_info["sp_authenticated"] else "public embed"
+        yt_auth_label = auth_info["yt_label"]
         if phase == "working":
             state_label = f"importing ({progress or 'working…'})"
         elif phase == "choice":
@@ -1874,7 +2075,7 @@ class MP3PlayApp:
         if self._is_dashboard_tty():
             self.say(
                 f"Spotify: {state_label} · dir {music_disp} · {mode_disp} · "
-                f"workers {workers} · {resolver_label}",
+                f"workers {workers} · {resolver_label} · YT auth: {yt_auth_label}",
                 "info",
             )
             return
@@ -1885,6 +2086,7 @@ class MP3PlayApp:
             f"  downloads  : {'enabled (' + mode_disp + ')' if dl_enabled else 'disabled (local-only)'}",
             f"  workers    : {workers}",
             f"  metadata   : {resolver_label}",
+            f"  yt auth    : {yt_auth_label}",
         ]
         self.print_block("\n".join(lines))
 

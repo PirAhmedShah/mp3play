@@ -149,7 +149,8 @@ _HELP_RIGHT_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "PLAYLIST & SPOTIFY",
         (
-            ("spotify [add|replace] <url>", "Spotify import/dir/dl/status"),
+            ("spotify [url|retry|failed]", "Import, retry failed, workers"),
+            ("auth [status|browser|cookies]", "YouTube & Spotify auth"),
             ("add [-r] <path|url> / rm", "Edit playlist live"),
             ("queue / sort / filter", "Queue, sort, live filter"),
             ("bm / fav / timer", "Bookmarks, favs, sleep timer"),
@@ -162,7 +163,7 @@ _HELP_RIGHT_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("space,k  n/p  +/-  M", "Pause, track, vol, mute"),
             (", . < >  [ ] \\  a  f", "Seek, speed, A-B, fav"),
             ("v  z  t  e  b  /  i  r", "View, viz, theme, panels"),
-            ("S", "Paste Spotify link (add/replace)"),
+            ("S", "Spotify modal (r/a/f:retry/i)"),
         ),
     ),
 )
@@ -177,7 +178,7 @@ _HELP_MENU_KEYS: tuple[tuple[str, str], ...] = (
     ("f / i", "Toggle favorite / track info"),
     ("v / z / t", "Toggle view / cycle visualizer / cycle theme"),
     ("e / b / / / ?", "Open EQ / Playlist / Live Search / Help"),
-    ("S", "Paste & import Spotify track/album/playlist link"),
+    ("S", "Spotify import modal (paste, r/a, f:retry failed, i:reasons)"),
     ("m / Esc, q", "Return to NORMAL, Quit"),
 )
 _KEY_HINT_PAIRS: dict[PlayerMode, tuple[tuple[str, str], ...]] = {
@@ -1932,8 +1933,16 @@ class TerminalRenderer:
                 summary = snapshot.spotify_summary or (
                     msg.text if toast_key is not None else "Spotify ready"
                 )
+                has_fail = "failed" in summary.lower()
+                hint_tail = (
+                    "r:replace a:add f:retry Esc:cancel"
+                    if has_fail
+                    else "r:replace a:add Esc:cancel"
+                )
                 choice_s = self.style.paint(
-                    f"✔ {summary} · r:replace a:add Esc:cancel", fg="success", bold=True
+                    f"✔ {summary} · {hint_tail}",
+                    fg="warning" if has_fail else "success",
+                    bold=True,
                 )
                 res = f"{pill}  {_fit_cells(choice_s, avail)}"
             else:
@@ -3144,8 +3153,9 @@ class TerminalRenderer:
 
             tag_txt, tag_fg = _SPOTIFY_BADGE_MAP.get(status, ("[?]", "muted"))
             prefix = f"{'▸' if is_sel else ' '} {pos + 1:3d}. "
+            detail_cap = (inner_w // 2) if status == "failed" else (inner_w // 3)
             right_txt = (
-                truncate_cells(detail, max(0, inner_w // 3))
+                truncate_cells(detail, max(0, detail_cap))
                 if (detail and inner_w >= 44)
                 else ""
             )
@@ -3201,8 +3211,11 @@ class TerminalRenderer:
 
         # Compute exact phase-specific fingerprint (slicing only visible preview/active rows)
         if phase == "input":
-            rem_h_est = max(0, inner_h - (2 if inner_h >= 2 else 1))
             prev = snapshot.spotify_preview
+            has_failed_prev = any(r[0] == "failed" for r in prev) if prev else False
+            rem_h_est = max(0, inner_h - (2 if inner_h >= 2 else 1))
+            if has_failed_prev and rem_h_est >= 2:
+                rem_h_est -= 1
             if rem_h_est > 0 and prev:
                 n_prev = len(prev)
                 sel = max(0, min(snapshot.spotify_cursor, n_prev - 1))
@@ -3219,6 +3232,7 @@ class TerminalRenderer:
                 snapshot.input_buffer,
                 snapshot.cursor_pos,
                 snapshot.spotify_error,
+                has_failed_prev,
                 vis_prev,
             )
         elif phase == "working":
@@ -3254,9 +3268,17 @@ class TerminalRenderer:
             summary = snapshot.spotify_summary or (
                 snapshot.message.text if snapshot.message.is_visible(now) else "Spotify import ready"
             )
-            list_h_est = max(0, inner_h - (2 if inner_h >= 2 else 1))
             prev = snapshot.spotify_preview
             n_prev = len(prev)
+            failed_count = sum(1 for r in prev if r[0] == "failed") if prev else 0
+            header_rows = 2 if inner_h >= 2 else 1
+            sel_fail_detail = ""
+            if failed_count > 0 and prev and header_rows + 2 <= inner_h:
+                sel_chk = max(0, min(snapshot.spotify_cursor, n_prev - 1))
+                if prev[sel_chk][0] == "failed" and prev[sel_chk][2]:
+                    sel_fail_detail = prev[sel_chk][2]
+                    header_rows += 1
+            list_h_est = max(0, inner_h - header_rows)
             if list_h_est > 0 and prev:
                 sel = max(0, min(snapshot.spotify_cursor, n_prev - 1))
                 st = 0 if n_prev <= list_h_est else max(0, min(sel - list_h_est // 2, n_prev - list_h_est))
@@ -3271,6 +3293,8 @@ class TerminalRenderer:
                 fmt_label,
                 summary,
                 n_prev,
+                failed_count,
+                sel_fail_detail,
                 vis_prev,
             )
 
@@ -3334,6 +3358,18 @@ class TerminalRenderer:
 
             rem_h = inner_h - len(rows)
             if rem_h > 0 and snapshot.spotify_preview:
+                has_failed_prev = any(r[0] == "failed" for r in snapshot.spotify_preview)
+                if has_failed_prev and rem_h >= 2:
+                    retry_bar = (
+                        self.style.paint("[Ctrl-R]", fg="warning", bold=True)
+                        + self.style.paint(" retry failed  ", fg="text")
+                        + self.style.paint("[↑/↓]", fg="secondary", bold=True)
+                        + self.style.paint(" inspect  ", fg="muted")
+                        + self.style.paint("[Esc]", fg="muted", bold=True)
+                        + self.style.paint(" cancel", fg="muted")
+                    )
+                    rows.append(" " + retry_bar)
+                    rem_h = inner_h - len(rows)
                 rows.extend(
                     self._render_spotify_preview_rows(
                         snapshot.spotify_preview,
@@ -3472,19 +3508,55 @@ class TerminalRenderer:
                 else "Esc cancel"
             )
         else:
-            rows.append(" " + self.style.paint(f"✔ {summary}", fg="success", bold=True))
-            if inner_h >= 2:
-                action_bar = (
-                    self.style.paint("[r]", fg="accent", bold=True)
-                    + self.style.paint(" replace playlist  ", fg="text")
-                    + self.style.paint("[a]", fg="accent", bold=True)
-                    + self.style.paint(" add to current  ", fg="text")
-                    + self.style.paint("[↑/↓]", fg="secondary", bold=True)
-                    + self.style.paint(" browse  ", fg="muted")
-                    + self.style.paint("[Esc]", fg="muted", bold=True)
-                    + self.style.paint(" cancel", fg="muted")
+            failed_count = sum(1 for r in snapshot.spotify_preview if r[0] == "failed")
+            rows.append(
+                " "
+                + self.style.paint(
+                    f"✔ {summary}",
+                    fg="warning" if failed_count else "success",
+                    bold=True,
                 )
+            )
+            if inner_h >= 2:
+                if failed_count > 0:
+                    action_bar = (
+                        self.style.paint("[r]", fg="accent", bold=True)
+                        + self.style.paint(" replace  ", fg="text")
+                        + self.style.paint("[a]", fg="accent", bold=True)
+                        + self.style.paint(" add  ", fg="text")
+                        + self.style.paint("[f]", fg="warning", bold=True)
+                        + self.style.paint(f" retry failed ({failed_count})  ", fg="text")
+                        + self.style.paint("[i]", fg="info", bold=True)
+                        + self.style.paint(" reasons  ", fg="text")
+                        + self.style.paint("[Esc]", fg="muted", bold=True)
+                        + self.style.paint(" cancel", fg="muted")
+                    )
+                else:
+                    action_bar = (
+                        self.style.paint("[r]", fg="accent", bold=True)
+                        + self.style.paint(" replace playlist  ", fg="text")
+                        + self.style.paint("[a]", fg="accent", bold=True)
+                        + self.style.paint(" add to current  ", fg="text")
+                        + self.style.paint("[↑/↓]", fg="secondary", bold=True)
+                        + self.style.paint(" browse  ", fg="muted")
+                        + self.style.paint("[Esc]", fg="muted", bold=True)
+                        + self.style.paint(" cancel", fg="muted")
+                    )
                 rows.append(" " + action_bar)
+            if failed_count > 0 and len(rows) + 2 <= inner_h and snapshot.spotify_preview:
+                sel_idx = max(
+                    0, min(snapshot.spotify_cursor, len(snapshot.spotify_preview) - 1)
+                )
+                sel_status, _sel_lbl, sel_detail = snapshot.spotify_preview[sel_idx]
+                if sel_status == "failed" and sel_detail:
+                    rows.append(
+                        " "
+                        + self.style.paint("✖ ", fg="error", bold=True)
+                        + self.style.paint(
+                            truncate_cells(sel_detail, max(4, inner_w - 2)),
+                            fg="warning",
+                        )
+                    )
             list_h = inner_h - len(rows)
             if list_h > 0 and snapshot.spotify_preview:
                 rows.extend(
@@ -3496,7 +3568,10 @@ class TerminalRenderer:
                     )
                 )
             title = "Spotify Import · Ready"
-            title_right = f"{n_prev} item(s) · r/a/Esc" if n_prev else "r / a / Esc"
+            if failed_count > 0:
+                title_right = f"{n_prev} item(s) · {failed_count} failed · r/a/f/i/Esc"
+            else:
+                title_right = f"{n_prev} item(s) · r/a/Esc" if n_prev else "r / a / Esc"
 
         while len(rows) < inner_h:
             rows.append("")

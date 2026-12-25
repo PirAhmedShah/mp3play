@@ -753,8 +753,22 @@ class InputHandler:
         self.cursor = 0
         self._hist_prefix = None
         if cmd:
-            if not self.history or self.history[-1] != cmd:
-                self.history.append(cmd)
+            hist_entry = cmd
+            low_toks = cmd.lower().split()
+            if (
+                (len(low_toks) >= 4 and low_toks[0] == "auth" and low_toks[1] in ("spotify", "sp"))
+                or (
+                    len(low_toks) >= 5
+                    and low_toks[0] in ("spotify", "sp", "spot")
+                    and low_toks[1] in ("auth", "login")
+                    and low_toks[2] in ("spotify", "sp")
+                )
+            ):
+                # Never persist Spotify client secrets in command history.
+                raw_toks = cmd.split()
+                hist_entry = " ".join(raw_toks[:-1] + ["***"])
+            if not self.history or self.history[-1] != hist_entry:
+                self.history.append(hist_entry)
                 if len(self.history) > self.max_history:
                     del self.history[: len(self.history) - self.max_history]
             self.hist_idx = len(self.history)
