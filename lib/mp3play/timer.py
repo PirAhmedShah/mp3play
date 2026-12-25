@@ -13,6 +13,9 @@ __all__ = [
 ]
 
 VALID_TIMER_ACTIONS: tuple[str, ...] = ("pause", "quit")
+_INF: float = float("inf")
+_NEG_INF: float = float("-inf")
+_MONOTONIC = time.monotonic
 
 
 def _validate_action(action: str) -> str:
@@ -78,9 +81,22 @@ class SleepTimer:
     allowed track finishes (deactivating the timer).
     """
 
+    __slots__ = (
+        "state",
+        "_fade_triggered",
+        "_last_fmt_secs",
+        "_last_fmt_str",
+        "_last_fmt_tracks",
+        "_last_fmt_tracks_str",
+    )
+
     def __init__(self) -> None:
         self.state: SleepTimerState = SleepTimerState()
         self._fade_triggered: bool = False
+        self._last_fmt_secs: int = -1
+        self._last_fmt_str: str = ""
+        self._last_fmt_tracks: int = -1
+        self._last_fmt_tracks_str: str = ""
 
     @property
     def active(self) -> bool:
@@ -176,23 +192,28 @@ class SleepTimer:
           - ``"trigger"`` once when the timer expires (deactivating it).
           - ``None`` when inactive, track-based, or still counting down.
         """
-        if not self.state.active or self.state.mode != "time":
+        st = self.state
+        if not st.active or st.mode != "time":
             return None
 
-        now = _resolve_monotonic(now_monotonic)
+        if now_monotonic is None:
+            now = _MONOTONIC()
+        elif type(now_monotonic) is float:
+            if now_monotonic != now_monotonic or now_monotonic == _INF or now_monotonic == _NEG_INF:
+                raise ValueError(f"now_monotonic must be finite, got {now_monotonic!r}")
+            now = now_monotonic
+        else:
+            now = _resolve_monotonic(now_monotonic)
 
-        rem = self.state.end_monotonic - now
+        rem = st.end_monotonic - now
         if rem <= 0.0:
-            self.state.active = False
-            self.state.end_monotonic = 0.0
+            st.active = False
+            st.end_monotonic = 0.0
             self._fade_triggered = False
             return "trigger"
 
-        if (
-            self.state.fade_out_secs > 0.0
-            and rem <= self.state.fade_out_secs
-            and not self._fade_triggered
-        ):
+        fade_secs = st.fade_out_secs
+        if fade_secs > 0.0 and rem <= fade_secs and not self._fade_triggered:
             self._fade_triggered = True
             return "fade"
 
@@ -200,29 +221,55 @@ class SleepTimer:
 
     def remaining_seconds(self, now_monotonic: float | None = None) -> float:
         """Return remaining seconds for an active time-based timer, else ``0.0``."""
-        return self.state.remaining_seconds(now_monotonic)
+        st = self.state
+        if not st.active or st.mode != "time":
+            return 0.0
+        cur = _MONOTONIC() if now_monotonic is None else now_monotonic
+        rem = st.end_monotonic - cur
+        return rem if rem > 0.0 else 0.0
 
     def fade_duration_ms(self, now_monotonic: float | None = None) -> int:
         """Return the effective fade duration in milliseconds for the current timer."""
-        if not self.state.active or self.state.fade_out_secs <= 0.0:
+        st = self.state
+        if not st.active or st.fade_out_secs <= 0.0:
             return 0
-        if self.state.mode == "time":
+        if st.mode == "time":
             rem = self.remaining_seconds(now_monotonic)
-            secs = min(self.state.fade_out_secs, rem)
+            secs = st.fade_out_secs if st.fade_out_secs < rem else rem
         else:
-            secs = self.state.fade_out_secs
+            secs = st.fade_out_secs
         return max(0, round(secs * 1000.0))
 
     def format_remaining(self, now_monotonic: float | None = None) -> str:
         """Format the remaining countdown for status-bar display (empty when inactive)."""
-        if not self.state.active:
+        st = self.state
+        if not st.active:
             return ""
-        if self.state.mode == "tracks":
-            n = self.state.remaining_tracks
-            return "1 track" if n == 1 else f"{n} tracks"
+        if st.mode == "tracks":
+            n = st.remaining_tracks
+            if n == 1:
+                return "1 track"
+            if n == self._last_fmt_tracks:
+                return self._last_fmt_tracks_str
+            formatted = f"{n} tracks"
+            self._last_fmt_tracks = n
+            self._last_fmt_tracks_str = formatted
+            return formatted
 
-        rem = self.remaining_seconds(now_monotonic)
-        total_s = int(math.ceil(rem)) if rem > 0.0 else 0
+        cur = _MONOTONIC() if now_monotonic is None else now_monotonic
+        rem = st.end_monotonic - cur
+        if not (rem > 0.0):
+            total_s = 0
+        else:
+            ti = int(rem)
+            total_s = ti if rem == ti else ti + 1
+
+        if total_s == self._last_fmt_secs:
+            return self._last_fmt_str
+
         h, tail = divmod(total_s, 3600)
         m, s = divmod(tail, 60)
-        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+        formatted = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+        self._last_fmt_secs = total_s
+        self._last_fmt_str = formatted
+        return formatted

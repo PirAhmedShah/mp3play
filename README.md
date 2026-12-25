@@ -11,10 +11,10 @@ A modal terminal audio player for Linux built on GStreamer. Point it at a folder
 - Real-time FFT spectrum visualizer processed with NumPy (`bars`, `mirror`, `peaks`, `wave`, `off`).
 - Terminal album cover art rendered with Pillow half-block 24-bit color (falls back cleanly on 256-color, 16-color, or `NO_COLOR`).
 - Two switchable views: full-screen interactive dashboard (`--dashboard`) and inline scrollback HUD (`--compact`).
-- Vim-style modal input (`NORMAL`, `MENU`, `SEARCH`, `PLAYLIST`, `EQ`, `HELP`) with command history, tab completion, and fuzzy search.
+- Vim-style modal input (`NORMAL`, `MENU`, `SEARCH`, `PLAYLIST`, `EQ`, `HELP`, `SPOTIFY`) with command history, tab completion, and fuzzy search.
 - Playlist tools: Up-Next queue, smart shuffle, `off`/`all`/`one` repeat, live sort and filter, favorites, named bookmarks, sleep timer (by time or track count), and `.m3u`/`.m3u8`/`.pls` import/export.
 - Fast metadata reader (binary ID3v2/FLAC/OGG parsers + async `GstPbutils.Discoverer`) backed by a local SQLite cache.
-- **Spotify track/playlist import**: paste a link on the CLI or press `S` in MENU mode, reuse matching songs already in `~/Music/`, download only missing tracks via `yt-dlp`, and play them in provider order.
+- **Spotify track/album/playlist import**: pass a link on the CLI, run `spotify` (or paste a bare link) in NORMAL mode, or press `S` in MENU mode to open the interactive Spotify modal — matching songs already in `~/Music/` are reused, only missing tracks are downloaded via `yt-dlp`, and tracks play in Spotify order.
 - Session persistence (`--resume`) and MPRIS2 D-Bus integration (`playerctl` and desktop media keys).
 
 ## Screenshots
@@ -89,9 +89,10 @@ mp3play --export mix.m3u8 -r ~/Music           # export playlist
 mp3play --themes                               # list built-in themes
 mp3play --presets                              # list EQ presets
 
-# Spotify track/playlist import (reuses ~/Music matches, downloads missing only)
+# Spotify track/album/playlist import (reuses ~/Music matches, downloads missing in parallel)
 mp3play "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
-mp3play "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+mp3play "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
+mp3play -j 6 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
 mp3play --music-dir ~/Music --no-download "https://open.spotify.com/playlist/..."
 ```
 
@@ -121,6 +122,7 @@ mp3play --music-dir ~/Music --no-download "https://open.spotify.com/playlist/...
 | `--export <file>` | Export `.m3u8` or `.pls` and exit |
 | `--music-dir <dir>` | Local library directory for Spotify imports (default `~/Music`) |
 | `--no-download` | Resolve Spotify links against existing `--music-dir` files only |
+| `-j`, `--jobs`, `--download-workers <n>` | Parallel track downloads for Spotify imports (`1-12`, default `4`) |
 
 ## Controls
 
@@ -131,7 +133,8 @@ Type a command and press `Enter`. Press `Tab` to autocomplete, `Up`/`Down` for h
 - Seeking: `goto 12:30`, `12:30`, `1:02:03`, `90`, `45m`, `+30`, `-15`, `+1:00`, `50%`
 - Playback: `next [n]`, `prev [n]`, `t <n|+n|-n>`, `pause`, `play`, `vol <num|mute|max>`, `mute`, `speed <rate>`, `balance <val>`, `rg [on|off]`
 - Looping & Queue: `ab [a|b|clear]`, `queue <n>`, `qlist`, `qclear`, `shuffle [on|off]`, `repeat [off|all|one]`
-- Library: `/<text>` (search), `list`, `status`, `meta`, `sort <key> [desc]`, `filter <query>`, `add [-r] <path>`, `rm [n]`, `dedupe`, `fav`, `bm [name|load|del|list]`, `export <file>`
+- Library: `/<text>` (search), `list`, `status`, `meta`, `sort <key> [desc]`, `filter <query>`, `add [-r] <path|spotify-url>`, `rm [n]`, `dedupe`, `fav`, `bm [name|load|del|list]`, `export <file>`
+- Spotify (`sp`, `spot`): `spotify` (open paste modal), `spotify <url>` (or paste a bare Spotify URL/URI), `spotify add <url>`, `spotify replace <url>`, `spotify dir [path]`, `spotify download [on|off|toggle]`, `spotify workers [1-12]`, `spotify status`, `spotify cancel`
 - Interface & Timer: `theme <name|next|list>`, `view <compact|dashboard|toggle>`, `viz <style|next>`, `art [on|off]`, `eq [preset|set <band> <dB>|on|off|reset]`, `timer <30m|3t|off>`, `help`, `q`
 
 ### MENU Mode (`m` from empty prompt; `Esc` or `m` to return)
@@ -150,17 +153,17 @@ Type a command and press `Enter`. Press `Tab` to autocomplete, `Up`/`Down` for h
 | `v` / `z` / `t` | Switch view / visualizer / theme |
 | `e` / `b` / `/` | Open EQ / playlist browser / live search |
 | `i` / `r` / `?` | Track metadata / ReplayGain / help |
-| `S` | Import a Spotify track/playlist link (then `r` replace or `a` add) |
+| `S` | Open Spotify import modal (live link check, preview list, `r` replace / `a` add) |
 | `q` | Quit |
 
 ## Spotify Link Import & Downloads
 
-Point `mp3play` at a Spotify **track** or **playlist** URL (or `spotify:track:` / `spotify:playlist:` URI):
+Point `mp3play` at a Spotify **track**, **album**, or **playlist** URL (including legacy `/user/<user>/playlist/...` links) or `spotify:` URI:
 
 1. Spotify metadata is resolved in order using the official Web API when credentials are configured, or the public embed endpoint as a zero-config fallback.
 2. `~/Music/` is scanned **non-recursively** (direct files only) and indexed by a loose canonical song key.
 3. Each requested track is matched against that index by hash; matching local files are reused, including repeated playlist entries.
-4. Only unavailable tracks are downloaded via `yt-dlp` (YouTube search first, SoundCloud fallback), converted/tagged with `ffmpeg`, and written flat into `~/Music/` as `<Artist> - <Title>.<ext>` with atomic temp-file moves.
+4. Only unavailable tracks are downloaded in parallel via `yt-dlp` (default 4 workers, configurable `1-12` via `-j`/`--jobs`, `MP3PLAY_DOWNLOAD_WORKERS`, `download_workers`, or `spotify workers`; YouTube search first, SoundCloud fallback), converted/tagged with `ffmpeg`, and written flat into `~/Music/` as `<Artist> - <Title>.<ext>` with atomic temp-file moves.
 5. The playlist is played in the exact order supplied by Spotify.
 
 ### Song matching / hashing
@@ -174,13 +177,24 @@ To avoid fetching the same recording twice across spelling/metadata differences,
 - If audio tags are missing, `Artist - Title` is parsed from the filename.
 - The non-recursive index is cached in `~/.cache/mp3play/library.sqlite3` keyed by path + mtime + size.
 
-### MENU-mode paste import
+### In-player Spotify import (MENU & NORMAL modes)
 
-Press `m` for MENU mode, then **`S`** to open the Spotify import prompt. Paste any Spotify track/playlist link and press `Enter`:
+**MENU mode (like live search):** press `m` for MENU mode (or `b` for the playlist browser), then **`S`** to open the interactive Spotify modal:
 
-- Resolution, library matching, and downloads run in a background thread with progress in the status/footer.
-- When ready, choose **`r`** to replace the active playlist (in Spotify order, starting track 1), **`a`** to append to the current playlist, or **`Esc`** to cancel.
-- Existing playback continues uninterrupted when adding to a non-empty playlist.
+- Paste any Spotify track, album, or playlist URL/URI via terminal paste (`Ctrl+Shift+V` / middle-click) or `Ctrl+V` (reads Linux clipboard via `wl-paste`/`xclip`/`xsel`) — the modal validates the link live as you paste/type and shows the target library directory and download format/mode.
+- Press `Enter` to resolve, match local files, and download missing tracks in the background without interrupting playback (`Esc` cancels at any time).
+- When ready, browse the resolved track list (`↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`) with `[LOCAL]`, `[NEW]`, `[MISS]`, and `[FAIL]` status tags, then press **`r`** to replace the active playlist, **`a`** to append to the current playlist, or **`Esc`** to cancel.
+
+**NORMAL mode commands** (aliases: `sp`, `spot`):
+
+- `spotify` — open the interactive Spotify paste modal (or show importer status in non-TTY).
+- `spotify <url>` or paste a bare Spotify URL/URI — start importing and prompt to replace or add.
+- `spotify add <url>` / `add <spotify-url>` — import in the background and append automatically.
+- `spotify replace <url>` — import in the background, replace the playlist in Spotify order, and start track 1.
+- `spotify dir [path]` — show or change the local library directory at runtime.
+- `spotify download [on|off|toggle]` — toggle downloading missing tracks vs local-only matching.
+- `spotify workers [1-12]` — show or update parallel download worker concurrency (persisted to config).
+- `spotify status` / `spotify cancel` — inspect importer status or cancel an active import.
 
 ### Spotify credentials (optional)
 
@@ -198,6 +212,7 @@ Or put them in `~/.config/mp3play/config.json`:
   "music_dir": "~/Music",
   "download_format": "mp3",
   "download_quality": "320",
+  "download_workers": 4,
   "spotify_client_id": "",
   "spotify_client_secret": ""
 }

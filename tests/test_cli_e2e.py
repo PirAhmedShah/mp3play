@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import os
 from pathlib import Path
+import pty
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -29,9 +33,9 @@ from mp3play.models import (
     ViewMode,
     VisualizerStyle,
 )
-from mp3play.themes import ColorCapability, list_themes
+from mp3play.themes import ColorCapability, list_themes, strip_ansi
 from mp3play.ui import TerminalRenderer
-from tests.conftest_helpers import create_test_library
+from tests.conftest_helpers import create_test_audio, create_test_library
 
 STAGING_ROOT = Path(__file__).resolve().parent.parent
 BIN_MP3PLAY = STAGING_ROOT / "bin" / "mp3play"
@@ -362,6 +366,127 @@ class TestMP3PlayAppE2E(unittest.TestCase):
             )
         finally:
             app.cleanup()
+
+    def test_interactive_pty_seek_no_flicker_and_modal_flows(self) -> None:
+        """Real PTY E2E: rapid ','/'.' seeks, paused seeks, speed, views, and modals."""
+        mp3 = create_test_audio(
+            self.tmp_path / "pty_long.mp3",
+            duration_secs=20.0,
+            freq=440.0,
+            fmt="mp3",
+            tags={"title": "PTY Song", "artist": "Tester"},
+        )
+        flac = create_test_audio(
+            self.tmp_path / "pty_second.flac",
+            duration_secs=10.0,
+            freq=660.0,
+            fmt="flac",
+            tags={"title": "Second PTY Track", "artist": "Tester"},
+        )
+
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        os.set_blocking(master_fd, False)
+        slave_out = os.fdopen(os.dup(slave_fd), "w", buffering=1, encoding="utf-8", errors="replace")
+
+        def _drain() -> None:
+            while True:
+                try:
+                    if not os.read(master_fd, 65536):
+                        break
+                except BlockingIOError:
+                    break
+
+        try:
+            app = MP3PlayApp(
+                [str(mp3), str(flac)],
+                xdg_paths=XdgPaths(base_dir=self.tmp_path / "xdg_pty"),
+                audio_sink="fakesink",
+                is_tty=True,
+                mpris_enabled=False,
+                stream=slave_out,
+                stdin_fd=slave_fd,
+                discover_async=False,
+                save_session_on_exit=False,
+            )
+
+            seek_positions: list[int] = []
+            knob_cols: list[int] = []
+            recording = [False]
+            orig_render = app.renderer.render
+
+            def _spy_render(snap, **kw):
+                if recording[0]:
+                    seek_positions.append(snap.position_ns)
+                    if snap.duration_ns and snap.duration_ns > 0:
+                        lines = app.renderer.render_dashboard_lines(snap, 100, 30)
+                        for ln in lines:
+                            plain = strip_ansi(ln)
+                            if "●" in plain:
+                                knob_cols.append(plain.find("●"))
+                                break
+                res = orig_render(snap, **kw)
+                _drain()
+                return res
+
+            app.renderer.render = _spy_render  # type: ignore[method-assign]
+
+            events = [
+                (120, b"m"),        # MENU mode
+                (220, b"."),        # +5s
+                (270, b"."),        # +5s
+                (340, b","),        # -5s
+                (420, b" "),        # pause
+                (490, b"."),        # seek while paused
+                (560, b" "),        # resume
+                (630, b"]"),        # speed 1.1x
+                (700, b"\\"),       # speed 1.0x
+                (770, b"v"),        # compact view
+                (840, b"v"),        # dashboard view
+                (910, b"b"),        # playlist browser
+                (960, b"j"),        # move cursor
+                (1010, b"\x1b"),    # exit playlist
+                (1060, b"e"),       # EQ modal
+                (1110, b"\x1b"),    # exit EQ
+                (1160, b"\x1b"),    # back to NORMAL mode
+                (1200, b"\x13"),    # Ctrl-S live search from NORMAL (must NOT freeze stdout via XOFF)
+                (1250, b"second"),  # filter for second track
+                (1310, b"\r"),      # jump to track 2
+                (1400, b"m"),       # menu mode
+                (1460, b"q"),       # quit cleanly
+            ]
+            for ms, payload in events:
+                def _send(data: bytes = payload, t: int = ms) -> bool:
+                    if t == 220:
+                        recording[0] = True
+                    elif t == 770:
+                        recording[0] = False
+                    os.write(master_fd, data)
+                    _drain()
+                    return False
+
+                GLib.timeout_add(ms, _send)
+
+            GLib.timeout_add(5000, lambda: (app.quit(), False)[1])
+            rc = app.run()
+            _drain()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(app.current_track_index, 1)
+            self.assertGreaterEqual(len(seek_positions), 5)
+            # Seeking forward/backward must never dip near 0 during GStreamer FLUSH
+            self.assertTrue(
+                all(p >= 2_000_000_000 for p in seek_positions),
+                msg=f"position dipped toward 0 during seeks: {seek_positions}",
+            )
+            self.assertTrue(
+                all(c > 10 for c in knob_cols),
+                msg=f"progress knob flickered toward start: {knob_cols}",
+            )
+        finally:
+            slave_out.close()
+            os.close(slave_fd)
+            os.close(master_fd)
 
 
 if __name__ == "__main__":

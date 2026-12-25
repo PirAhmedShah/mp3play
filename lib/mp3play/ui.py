@@ -7,29 +7,37 @@ Provides ``TerminalRenderer`` supporting:
      synchronized updates (``DEC 2026``), differential frame skipping, Pillow
      half-block album art, multi-row spectrum visualizer, gradient progress
      bar with A-B loop range, and modal context panels (``PLAYLIST``,
-     ``SEARCH``, ``EQ``, ``HELP``).
-- Polished Rich / plain-text static block formatters for CLI/scrollback commands
+     ``SEARCH``, ``EQ``, ``HELP``, ``SPOTIFY``).
+- Polished ANSI / plain-text static block formatters for CLI/scrollback commands
   (playlist, status, track info, help, equalizer, bookmarks) and exact
   backward-compatible non-TTY track announcements.
+
+Performance design:
+- Heavy optional modules (``rich.*``, ``art`` [Pillow/NumPy], ``spectrum``,
+  ``spotify``) are imported lazily on first use so ``import mp3play.ui`` stays
+  near-instant.
+- Strict viewport slicing: off-screen playlist/search/Spotify tracks are never
+  formatted or indexed per frame.
+- Value-fingerprinted panel & row caches ensure static panels (header, hero,
+  playlist, EQ, help, footer, progress) are never rebuilt when unchanged, while
+  remaining 100% immune to stale frames on in-place Track/Audio/Loop/Timer/
+  Message mutations or theme/size changes.
+- Pre-compiled SGR prefixes, progress-bar lookup tables, VU-meter tables,
+  resampling plans, cached duration strings, and exact-width box rendering
+  eliminate redundant regex ANSI stripping and per-cell color interpolation.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import io
 import math
 import shutil
 import sys
 import time
 from collections.abc import Collection, Sequence
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
-from rich import box
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
-
-from .art import AlbumArtRenderer
 from .models import (
     EQ_BAND_COUNT,
     EQ_BAND_LABELS,
@@ -49,21 +57,30 @@ from .models import (
     VisualizerStyle,
 )
 from .parsers import (
+    GST_SECOND,
     format_bitrate,
     format_filesize,
     format_sample_rate,
     format_time,
 )
-from .spectrum import ColorFn, render_multi_row, render_single_row
 from .themes import (
     ANSI_RESET,
     ColorCapability,
     StyleEngine,
+    Theme,
     cell_width,
     detect_color_capability,
+    hex_to_rgb,
+    rgb_to_ansi16,
+    rgb_to_xterm256,
     strip_ansi,
     truncate_cells,
 )
+
+if TYPE_CHECKING:
+    from rich.console import Console
+    from .art import AlbumArtRenderer
+    from .spectrum import ColorFn
 
 __all__ = [
     "TerminalRenderer",
@@ -76,6 +93,7 @@ _CURSOR_SHOW = "\x1b[?25h"
 _SYNC_BEGIN = "\x1b[?2026h"
 _SYNC_END = "\x1b[?2026l"
 _CLEAR_EOL = "\x1b[K"
+_CLEAR_EOL_CRLF = "\x1b[K\r\n"
 _CLEAR_SCREEN_HOME = "\x1b[2J\x1b[H"
 _CURSOR_HOME = "\x1b[H"
 
@@ -91,15 +109,226 @@ _LEVEL_COLORS: dict[str, str] = {
     "info": "info",
     "warn": "warning",
 }
+_ACTIVE_STAGE_META: dict[str, tuple[str, str]] = {
+    "searching": ("⌕", "warning"),
+    "downloading": ("↓", "info"),
+    "converting": ("⚙", "accent"),
+    "tagging": ("⚙", "secondary"),
+    "done": ("✔", "success"),
+}
+_SPOTIFY_BADGE_MAP: dict[str, tuple[str, str]] = {
+    "downloaded": ("[NEW]", "success"),
+    "existing": ("[LOCAL]", "info"),
+    "missing": ("[MISS]", "warning"),
+    "failed": ("[FAIL]", "error"),
+}
+
+_HELP_LEFT_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "SEEKING & PLAYBACK",
+        (
+            ("goto 12:30 / +30 / 50%", "Seek time, offset, or %"),
+            ("next [n] / prev [n]", "Skip forward / backward"),
+            ("t 12 / t +2 / t last", "Jump to track"),
+            ("pause / play / q", "Toggle pause / resume / quit"),
+            ("ab [a|b|clear]", "A-B section loop"),
+        ),
+    ),
+    (
+        "AUDIO & DSP",
+        (
+            ("vol 70 / +10 / mute", "Volume & mute control"),
+            ("speed 1.25 / normal", "Playback rate (0.25-4x)"),
+            ("balance L/C/R / +=.2", "Stereo pan"),
+            ("eq [preset|set <b> <dB>]", "10-band graphic EQ"),
+            ("rg [on|off]", "ReplayGain normalization"),
+        ),
+    ),
+)
+_HELP_RIGHT_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "PLAYLIST & SPOTIFY",
+        (
+            ("spotify [add|replace] <url>", "Spotify import/dir/dl/status"),
+            ("add [-r] <path|url> / rm", "Edit playlist live"),
+            ("queue / sort / filter", "Queue, sort, live filter"),
+            ("bm / fav / timer", "Bookmarks, favs, sleep timer"),
+            ("theme / view / viz / art", "Appearance & layout"),
+        ),
+    ),
+    (
+        "MENU KEYS (press m)",
+        (
+            ("space,k  n/p  +/-  M", "Pause, track, vol, mute"),
+            (", . < >  [ ] \\  a  f", "Seek, speed, A-B, fav"),
+            ("v  z  t  e  b  /  i  r", "View, viz, theme, panels"),
+            ("S", "Paste Spotify link (add/replace)"),
+        ),
+    ),
+)
+_HELP_MENU_KEYS: tuple[tuple[str, str], ...] = (
+    ("space / k", "Pause / resume"),
+    ("n / →, p / ←", "Next / previous track"),
+    ("+ / -, ↑ / ↓", "Volume ±5%"),
+    ("M", "Toggle mute"),
+    (", / . , < / >", "Seek ±5s / ±30s"),
+    ("[ / ] / \\", "Speed ±0.1x / reset 1.0x"),
+    ("s / l / a / r", "Shuffle / repeat / A-B loop / ReplayGain"),
+    ("f / i", "Toggle favorite / track info"),
+    ("v / z / t", "Toggle view / cycle visualizer / cycle theme"),
+    ("e / b / / / ?", "Open EQ / Playlist / Live Search / Help"),
+    ("S", "Paste & import Spotify track/album/playlist link"),
+    ("m / Esc, q", "Return to NORMAL, Quit"),
+)
+_KEY_HINT_PAIRS: dict[PlayerMode, tuple[tuple[str, str], ...]] = {
+    PlayerMode.NORMAL: (
+        ("m", "menu"),
+        ("Tab", "complete"),
+        ("/", "search"),
+        ("Ctrl-S", "live-find"),
+        ("?", "help"),
+        ("q", "quit"),
+    ),
+    PlayerMode.MENU: (
+        ("Space", "pause"),
+        ("n/p", "track"),
+        ("+/-", "vol"),
+        (",/.", "seek"),
+        ("/", "search"),
+        ("S", "spotify"),
+        ("b", "list"),
+        ("e", "EQ"),
+        ("a", "A-B"),
+        ("f", "fav"),
+        ("v", "view"),
+        ("z", "viz"),
+        ("t", "theme"),
+        ("Esc", "normal"),
+    ),
+    PlayerMode.SEARCH: (
+        ("↑/↓", "select"),
+        ("Enter", "jump"),
+        ("Ctrl-U", "clear"),
+        ("Esc", "cancel"),
+    ),
+    PlayerMode.PLAYLIST: (
+        ("j/k", "move"),
+        ("Enter", "play"),
+        ("q", "queue"),
+        ("f", "fav"),
+        ("d", "remove"),
+        ("/", "search"),
+        ("S", "spotify"),
+        ("Esc", "back"),
+    ),
+    PlayerMode.EQ: (
+        ("←/→", "band"),
+        ("↑/↓", "±1dB"),
+        ("p", "preset"),
+        ("r", "reset"),
+        ("Space", "toggle"),
+        ("Esc", "back"),
+    ),
+    PlayerMode.HELP: (("Esc/q/?", "close help"),),
+}
+
+# Lazy-imported callables cached on first use
+_lazy_render_single_row: Any = None
+_lazy_render_multi_row: Any = None
+_lazy_parse_spotify_url: Any = None
+_lazy_art_cls: Any = None
+
+# Bounded module-level caches for pure formatting/resampling
+_TIME_STR_CACHE: dict[int, str] = {}
+_RESAMPLE_PLANS: dict[tuple[int, int], tuple[tuple[int, int, float, float], ...]] = {}
+_ZERO_TUPLES: dict[int, tuple[float, ...]] = {}
+
+
+def _get_spectrum_renderers() -> tuple[Any, Any]:
+    global _lazy_render_single_row, _lazy_render_multi_row
+    if _lazy_render_single_row is None:
+        from .spectrum import render_multi_row, render_single_row
+
+        _lazy_render_single_row = render_single_row
+        _lazy_render_multi_row = render_multi_row
+    return _lazy_render_single_row, _lazy_render_multi_row
+
+
+def _get_parse_spotify_url() -> Any:
+    global _lazy_parse_spotify_url
+    if _lazy_parse_spotify_url is None:
+        from .spotify import parse_spotify_url
+
+        _lazy_parse_spotify_url = parse_spotify_url
+    return _lazy_parse_spotify_url
+
+
+def _get_album_art_cls() -> Any:
+    global _lazy_art_cls
+    if _lazy_art_cls is None:
+        from .art import AlbumArtRenderer
+
+        _lazy_art_cls = AlbumArtRenderer
+    return _lazy_art_cls
+
+
+def _format_time_cached(ns: int | None) -> str:
+    """Cached ``format_time(ns)`` with exact parity to ``parsers.format_time``."""
+    if ns is None or ns < 0:
+        return "--:--"
+    secs = int(ns // GST_SECOND)
+    cached = _TIME_STR_CACHE.get(secs)
+    if cached is not None:
+        return cached
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    res = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+    if len(_TIME_STR_CACHE) >= 8192:
+        _TIME_STR_CACHE.clear()
+    _TIME_STR_CACHE[secs] = res
+    return res
 
 
 def _clamp01(v: float) -> float:
     f = float(v)
-    if math.isnan(f) or f <= 0.0:
+    if f <= 0.0 or f != f:
         return 0.0
     if f >= 1.0:
         return 1.0
     return f
+
+
+def _clamp_percent(v: Any) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(f) or f <= 0.0:
+        return 0.0
+    if f >= 100.0:
+        return 100.0
+    return f
+
+
+def _get_resample_plan(n: int, target: int) -> tuple[tuple[int, int, float, float], ...]:
+    key = (n, target)
+    plan = _RESAMPLE_PLANS.get(key)
+    if plan is not None:
+        return plan
+    scale = (n - 1) / max(1, target - 1)
+    n_last = n - 1
+    entries: list[tuple[int, int, float, float]] = []
+    for i in range(target):
+        pos = i * scale
+        lo = int(pos)
+        hi = n_last if lo >= n_last else lo + 1
+        frac = pos - lo
+        entries.append((lo, hi, 1.0 - frac, frac))
+    plan = tuple(entries)
+    if len(_RESAMPLE_PLANS) >= 256:
+        _RESAMPLE_PLANS.clear()
+    _RESAMPLE_PLANS[key] = plan
+    return plan
 
 
 def _resample_values(values: Sequence[float], target: int) -> tuple[float, ...]:
@@ -108,22 +337,28 @@ def _resample_values(values: Sequence[float], target: int) -> tuple[float, ...]:
         return ()
     n = len(values)
     if n == 0:
-        return (0.0,) * target
+        z = _ZERO_TUPLES.get(target)
+        if z is None:
+            z = (0.0,) * target
+            if len(_ZERO_TUPLES) < 256:
+                _ZERO_TUPLES[target] = z
+        return z
     if n == target:
-        return tuple(_clamp01(v) for v in values)
+        return tuple(
+            0.0 if (f <= 0.0 or f != f) else (1.0 if f >= 1.0 else f)
+            for f in map(float, values)
+        )
     if n == 1:
         return (_clamp01(values[0]),) * target
-    out: list[float] = []
-    scale = (n - 1) / max(1, target - 1)
-    for i in range(target):
-        pos = i * scale
-        lo = int(pos)
-        hi = min(n - 1, lo + 1)
-        frac = pos - lo
-        v_lo = _clamp01(values[lo])
-        v_hi = _clamp01(values[hi])
-        out.append(_clamp01(v_lo * (1.0 - frac) + v_hi * frac))
-    return tuple(out)
+    src = [
+        0.0 if (f <= 0.0 or f != f) else (1.0 if f >= 1.0 else f)
+        for f in map(float, values)
+    ]
+    plan = _get_resample_plan(n, target)
+    return tuple(
+        1.0 if (val := src[lo] * w_lo + src[hi] * w_hi) > 1.0 else val
+        for lo, hi, w_lo, w_hi in plan
+    )
 
 
 def _format_channels(ch: int | None) -> str:
@@ -162,13 +397,37 @@ def _format_timer_short(timer: SleepTimerState, now: float | None = None) -> str
 
 
 def _is_eq_non_flat(audio: AudioSettings) -> bool:
-    return audio.eq_enabled and any(abs(b) >= 0.05 for b in audio.eq_bands)
+    if not audio.eq_enabled:
+        return False
+    for b in audio.eq_bands:
+        if abs(b) >= 0.05:
+            return True
+    return False
+
+
+def _plain_width(s: str) -> int:
+    """Fast cell width for strings known to be ANSI-free (ASCII fast path)."""
+    if not s:
+        return 0
+    if s.isascii() and s.isprintable():
+        return len(s)
+    return cell_width(s)
 
 
 def _fit_cells(text: str, width: int, *, pad: bool = False, ellipsis: str = "…") -> str:
     """Ensure *text* has display width ``<= width``, optionally right-padded to ``width``."""
     if width <= 0:
         return ""
+    if not text:
+        return " " * width if pad else ""
+    if text.isascii() and text.isprintable():
+        cw = len(text)
+        if cw > width:
+            text = truncate_cells(text, width, ellipsis=ellipsis)
+            cw = cell_width(text)
+        if pad and cw < width:
+            return text + (" " * (width - cw))
+        return text
     cw = cell_width(text)
     if cw > width:
         text = truncate_cells(text, width, ellipsis=ellipsis)
@@ -190,6 +449,46 @@ def _join_lr(left: str, right: str, width: int, *, min_gap: int = 1) -> str:
     lw = cell_width(left_fit)
     gap = max(0, width - lw - rw)
     return left_fit + (" " * gap) + right
+
+
+def _find_focus_pos(items: Sequence[tuple[int, Track, bool]], target_idx: int) -> int:
+    """Find position of *target_idx* in *items* in O(1) for full/windowed lists."""
+    total = len(items)
+    if total == 0:
+        return 0
+    if 0 <= target_idx < total and items[target_idx][0] == target_idx:
+        return target_idx
+    off = target_idx - items[0][0]
+    if 0 <= off < total and items[off][0] == target_idx:
+        return off
+    for pos_i, (item_idx, _, _) in enumerate(items):
+        if item_idx == target_idx:
+            return pos_i
+    return max(0, min(target_idx, total - 1))
+
+
+@dataclass(frozen=True, slots=True)
+class _ProgressBarTable:
+    """Precomputed styled cells and prefix/suffix runs for a progress bar width."""
+
+    width: int
+    show_knob: bool
+    plain: bool
+    filled_cells: tuple[str, ...]
+    filled_prefixes: tuple[str, ...]
+    empty_runs: tuple[str, ...]
+    knob_cell: str
+    a_cell: str
+    b_cell: str
+    loop_filled_cell: str
+    loop_empty_cell: str
+    empty_cell: str
+    loop_filled_prefix: str
+    loop_empty_prefix: str
+    empty_prefix: str
+    fill_ch: str
+    empty_ch: str
+    loop_empty_ch: str
 
 
 class TerminalRenderer:
@@ -222,14 +521,277 @@ class TerminalRenderer:
             self.capability = capability
 
         self.style = StyleEngine(theme_name, self.capability)
-        self.art = AlbumArtRenderer(self.style.theme, self.capability)
+        self._art: AlbumArtRenderer | None = None
 
         self._in_alt_screen: bool = False
         self._cursor_hidden: bool = False
         self._inline_lines: int = 0
         self._needs_reset: bool = False
         self._last_frame: str | None = None
+        self._last_lines: list[str] | None = None
         self._last_size: tuple[int, int] = (0, 0)
+
+        # Style & render caches (initialized in _rebuild_style_caches)
+        self._cache_theme: Theme | None = None
+        self._cache_cap: ColorCapability | None = None
+        self._rebuild_style_caches(self.style.theme, self.capability)
+
+    @property
+    def art(self) -> AlbumArtRenderer:
+        """Lazily-initialized album cover renderer (defers Pillow/NumPy import)."""
+        if self._art is None:
+            art_cls = _get_album_art_cls()
+            self._art = art_cls(self.style.theme, self.capability)
+        return self._art
+
+    @art.setter
+    def art(self, value: AlbumArtRenderer) -> None:
+        self._art = value
+
+    def _sgr_prefix(
+        self,
+        fg: str | None = None,
+        bg: str | None = None,
+        *,
+        bold: bool = False,
+        dim: bool = False,
+        italic: bool = False,
+    ) -> str:
+        """Extract the exact ANSI SGR prefix emitted by ``self.style.paint``."""
+        if self.capability == ColorCapability.NONE:
+            return ""
+        sample = self.style.paint(
+            "\x00", fg=fg, bg=bg, bold=bold, dim=dim, italic=italic
+        )
+        idx = sample.find("\x00")
+        return sample[:idx] if idx > 0 else ""
+
+    def _rgb_fg_prefix(self, r: int, g: int, b: int) -> str:
+        cap = self.capability
+        if cap == ColorCapability.TRUECOLOR:
+            return f"\x1b[38;2;{r};{g};{b}m"
+        if cap == ColorCapability.ANSI256:
+            return f"\x1b[38;5;{rgb_to_xterm256(r, g, b)}m"
+        if cap == ColorCapability.ANSI16:
+            return f"\x1b[{rgb_to_ansi16(r, g, b)}m"
+        return ""
+
+    def _rebuild_style_caches(self, theme: Theme, cap: ColorCapability) -> None:
+        """Pre-compile style tokens and clear all theme/capability-dependent caches."""
+        self._cache_theme = theme
+        self._cache_cap = cap
+        style = self.style
+        plain = cap == ColorCapability.NONE
+
+        # Pre-rendered mode pills with exact cell widths
+        self._mode_pills: dict[PlayerMode, tuple[str, int]] = {}
+        for mode in PlayerMode:
+            label = mode.value.upper()
+            if plain:
+                pill = f"[{label}]"
+            elif mode == PlayerMode.NORMAL:
+                pill = style.paint(f" {label} ", fg=theme.mode_normal_fg, bg=theme.mode_normal_bg, bold=True)
+            elif mode == PlayerMode.MENU:
+                pill = style.paint(f" {label} ", fg=theme.mode_menu_fg, bg=theme.mode_menu_bg, bold=True)
+            elif mode == PlayerMode.SEARCH:
+                pill = style.paint(f" {label} ", fg=theme.mode_search_fg, bg=theme.mode_search_bg, bold=True)
+            elif mode == PlayerMode.PLAYLIST:
+                pill = style.paint(f" {label} ", fg=theme.mode_playlist_fg, bg=theme.mode_playlist_bg, bold=True)
+            elif mode == PlayerMode.EQ:
+                pill = style.paint(f" {label} ", fg=theme.mode_search_fg, bg=theme.accent, bold=True)
+            elif mode == PlayerMode.SPOTIFY:
+                pill = style.paint(f" {label} ", fg=theme.mode_normal_fg, bg=theme.success, bold=True)
+            else:
+                pill = style.paint(f" {label} ", fg=theme.mode_normal_fg, bg=theme.info, bold=True)
+            self._mode_pills[mode] = (pill, len(label) + 2)
+
+        # Pre-rendered playback status icons
+        self._state_icons: dict[PlaybackStatus, str] = {
+            PlaybackStatus.PLAYING: style.paint(PlaybackStatus.PLAYING.symbol, fg="success", bold=True),
+            PlaybackStatus.PAUSED: style.paint(PlaybackStatus.PAUSED.symbol, fg="warning", bold=True),
+            PlaybackStatus.BUFFERING: style.paint(PlaybackStatus.BUFFERING.symbol, fg="info", bold=True),
+            PlaybackStatus.STOPPED: style.paint(PlaybackStatus.STOPPED.symbol, fg="muted"),
+        }
+
+        # Pre-rendered header brand & theme tag
+        if plain:
+            self._brand_str = "[♪ mp3play]"
+            self._brand_w = 11
+        else:
+            self._brand_str = style.paint(" ♪ mp3play ", fg=theme.mode_normal_fg, bg=theme.primary, bold=True)
+            self._brand_w = 11
+        self._theme_tag_str = style.paint(f" {theme.name}", fg="muted")
+        self._theme_tag_w = len(theme.name) + 1
+        self._header_left_full = self._brand_str + self._theme_tag_str
+        self._header_left_full_w = self._brand_w + self._theme_tag_w
+
+        # Pre-compiled common SGR prefixes for hot row formatters
+        self._p_border = self._sgr_prefix("border")
+        self._p_text = self._sgr_prefix("text")
+        self._p_text_bold = self._sgr_prefix("text", bold=True)
+        self._p_text_dim = self._sgr_prefix("text_dim")
+        self._p_muted = self._sgr_prefix("muted")
+        self._p_primary = self._sgr_prefix("primary")
+        self._p_primary_bold = self._sgr_prefix("primary", bold=True)
+        self._p_secondary_bold = self._sgr_prefix("secondary", bold=True)
+        self._p_accent = self._sgr_prefix("accent")
+        self._p_accent_bold = self._sgr_prefix("accent", bold=True)
+        self._p_success_bold = self._sgr_prefix("success", bold=True)
+        self._p_highlight = self._sgr_prefix(theme.highlight_fg, theme.highlight_bg, bold=True)
+        self._p_info = self._sgr_prefix("info")
+        self._p_info_bold = self._sgr_prefix("info", bold=True)
+        self._p_warning_bold = self._sgr_prefix("warning", bold=True)
+        self._p_error_bold = self._sgr_prefix("error", bold=True)
+        self._p_fav = self._sgr_prefix("favorite")
+
+        # Pre-rendered single-char symbols / badges
+        self._box_vl_cache: dict[str, str] = {"border": style.paint("│", fg="border")}
+        self._sym_play_cur = style.paint("▶", fg="success", bold=True)
+        self._sym_sel = style.paint("▸", fg="accent")
+        self._sym_space_muted = style.paint(" ", fg="muted")
+        self._sym_queue = style.paint("⊕", fg="secondary", bold=True)
+        self._sym_fav = style.paint("★", fg="favorite")
+        self._sym_dot_sep = style.paint(" · ", fg="muted")
+        self._badge_shuffle_hdr = style.paint("⤨", fg="info", bold=True)
+        self._badge_rep_all_hdr = style.paint(RepeatMode.ALL.symbol, fg="accent", bold=True)
+        self._badge_rep_one_hdr = style.paint(RepeatMode.ONE.symbol, fg="accent", bold=True)
+        self._badge_shuffle_cmp = style.paint("⤨", fg="info")
+        self._badge_rep_all_cmp = style.paint(RepeatMode.ALL.symbol, fg="accent")
+        self._badge_rep_one_cmp = style.paint(RepeatMode.ONE.symbol, fg="accent")
+        self._badge_eq_cmp = style.paint("EQ", fg="accent")
+        self._vol_mute_str = style.paint("✕ MUTE", fg="error", bold=True)
+
+        # Pre-decoded RGB triples for spectrum visualizer & fast ColorFn
+        self._viz_rgb: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]] = (
+            hex_to_rgb(theme.viz_low),
+            hex_to_rgb(theme.viz_mid),
+            hex_to_rgb(theme.viz_high),
+        )
+        self._viz_peak_prefix = self._sgr_prefix(theme.viz_peak, bold=True)
+        self._viz_peak_glyph_cache: dict[str, str] = {}
+        self._viz_level_prefix_cache: dict[float, str] = {}
+        self._viz_cell_cache: dict[tuple[str, str], str] = {}
+        self._viz_rgb_prefix_cache: dict[tuple[int, int, int], str] = {}
+        self._cached_viz_color_fn: ColorFn | None = self._build_viz_color_fn()
+
+        # Widget / table caches
+        self._vu_cache: dict[int, tuple[str, ...]] = {}
+        self._vol_gauge_cache: dict[tuple[bool, int, int, int], tuple[str, int]] = {}
+        self._progress_bar_tables: dict[tuple[int, bool], _ProgressBarTable] = {}
+        self._progress_bar_cache: dict[tuple[int, bool, int, int, int | None, int | None], str] = {}
+        self._key_hints_cache: dict[tuple[PlayerMode, str, int | None], str] = {}
+        self._box_bot_cache: dict[tuple[int, str], str] = {}
+        self._box_blank_cache: dict[tuple[int, str], str] = {}
+        self._box_top_cache: dict[tuple[str, str, int, str, str], str] = {}
+
+        # Panel & row caches
+        self._cache_header: tuple[Any, str] | None = None
+        self._cache_hero: dict[tuple[int, int, bool], tuple[Any, Any, tuple[str, ...]]] = {}
+        self._cache_hero_strip: tuple[Any, tuple[str, ...]] | None = None
+        self._cache_progress: tuple[Any, tuple[str, ...]] | None = None
+        self._cache_playlist: tuple[Any, tuple[str, ...]] | None = None
+        self._playlist_row_cache: dict[Any, str] = {}
+        self._cache_search: tuple[Any, tuple[str, ...]] | None = None
+        self._search_row_cache: dict[Any, str] = {}
+        self._cache_eq: tuple[Any, tuple[str, ...]] | None = None
+        self._cache_help: dict[tuple[int, int], tuple[str, ...]] = {}
+        self._cache_spotify: tuple[Any, tuple[str, ...]] | None = None
+        self._spotify_row_cache: dict[Any, str] = {}
+        self._cache_viz: tuple[Any, tuple[str, ...]] | None = None
+        self._cache_footer: tuple[Any, tuple[str, ...]] | None = None
+        self._cache_compact_l1: tuple[Any, str] | None = None
+        self._cache_compact_viz: tuple[Any, str] | None = None
+        self._cache_compact_bot: tuple[Any, str] | None = None
+        self._rich_console_cache: dict[tuple[int, bool], tuple[Any, io.StringIO]] = {}
+        self._last_lines = None
+
+    def _sync_style_caches(self) -> None:
+        theme = self.style.theme
+        cap = self.capability
+        if theme is not self._cache_theme or cap != self._cache_cap or self.style.capability != cap:
+            self._rebuild_style_caches(theme, cap)
+
+    def _build_viz_color_fn(self) -> ColorFn | None:
+        if self.capability == ColorCapability.NONE:
+            return None
+        (r1, g1, b1), (r2, g2, b2), (r3, g3, b3) = self._viz_rgb
+        dr12, dg12, db12 = r2 - r1, g2 - g1, b2 - b1
+        dr23, dg23, db23 = r3 - r2, g3 - g2, b3 - b2
+        cap = self.capability
+        peak_prefix = self._viz_peak_prefix
+        peak_glyph_cache = self._viz_peak_glyph_cache
+        level_prefix_cache = self._viz_level_prefix_cache
+        cell_cache = self._viz_cell_cache
+        rgb_prefix_cache = self._viz_rgb_prefix_cache
+        reset = ANSI_RESET
+
+        def _level_prefix(level: float) -> str:
+            pref = level_prefix_cache.get(level)
+            if pref is not None:
+                return pref
+            if level <= 0.0 or level != level:
+                rgb = (r1, g1, b1)
+            elif level >= 1.0:
+                rgb = (r3, g3, b3)
+            elif level <= 0.5:
+                u = level * 2.0
+                rgb = (
+                    int(r1 + dr12 * u + 0.5),
+                    int(g1 + dg12 * u + 0.5),
+                    int(b1 + db12 * u + 0.5),
+                )
+            else:
+                u = (level - 0.5) * 2.0
+                rgb = (
+                    int(r2 + dr23 * u + 0.5),
+                    int(g2 + dg23 * u + 0.5),
+                    int(b2 + db23 * u + 0.5),
+                )
+            pref = rgb_prefix_cache.get(rgb)
+            if pref is None:
+                r, g, b = rgb
+                if cap == ColorCapability.TRUECOLOR:
+                    pref = f"\x1b[38;2;{r};{g};{b}m"
+                elif cap == ColorCapability.ANSI256:
+                    pref = f"\x1b[38;5;{rgb_to_xterm256(r, g, b)}m"
+                else:
+                    pref = f"\x1b[{rgb_to_ansi16(r, g, b)}m"
+                if len(rgb_prefix_cache) >= 2048:
+                    rgb_prefix_cache.clear()
+                rgb_prefix_cache[rgb] = pref
+            if len(level_prefix_cache) >= 1024:
+                level_prefix_cache.clear()
+            level_prefix_cache[level] = pref
+            return pref
+
+        def _color(glyph: str, level: float, is_peak: bool) -> str:
+            if not glyph:
+                return ""
+            if is_peak:
+                if len(glyph) == 1:
+                    res = peak_glyph_cache.get(glyph)
+                    if res is not None:
+                        return res
+                    res = f"{peak_prefix}{glyph}{reset}"
+                    if len(peak_glyph_cache) < 256:
+                        peak_glyph_cache[glyph] = res
+                    return res
+                return f"{peak_prefix}{glyph}{reset}"
+            if len(glyph) == 1:
+                pref = _level_prefix(level)
+                ck = (glyph, pref)
+                res = cell_cache.get(ck)
+                if res is not None:
+                    return res
+                res = f"{pref}{glyph}{reset}"
+                if len(cell_cache) >= 2048:
+                    cell_cache.clear()
+                cell_cache[ck] = res
+                return res
+            pref = _level_prefix(level)
+            return f"{pref}{glyph}{reset}"
+
+        return _color
 
     @property
     def theme_name(self) -> str:
@@ -242,15 +804,21 @@ class TerminalRenderer:
     def set_theme(self, theme_name: str) -> None:
         """Switch active color theme and invalidate cached frame."""
         self.style.set_theme(theme_name)
-        self.art.set_theme(self.style.theme)
+        if self._art is not None:
+            self._art.set_theme(self.style.theme)
         self._last_frame = None
+        self._last_lines = None
+        self._rebuild_style_caches(self.style.theme, self.capability)
 
     def set_capability(self, capability: ColorCapability) -> None:
         """Update terminal color capability and invalidate cached frame."""
         self.capability = capability
         self.style.set_capability(capability)
-        self.art.set_capability(capability)
+        if self._art is not None:
+            self._art.set_capability(capability)
         self._last_frame = None
+        self._last_lines = None
+        self._rebuild_style_caches(self.style.theme, self.capability)
 
     def get_size(self) -> tuple[int, int]:
         """Return ``(columns, rows)`` terminal dimensions."""
@@ -282,6 +850,7 @@ class TerminalRenderer:
         self._cursor_hidden = True
         self._needs_reset = True
         self._last_frame = None
+        self._last_lines = None
 
     def leave_alt_screen(self) -> None:
         """Leave the alternate screen buffer and restore cursor (idempotent)."""
@@ -292,6 +861,7 @@ class TerminalRenderer:
         self._in_alt_screen = False
         self._cursor_hidden = False
         self._last_frame = None
+        self._last_lines = None
 
     def clear_inline(self) -> None:
         """Erase any previously drawn inline COMPACT HUD lines cleanly."""
@@ -314,6 +884,7 @@ class TerminalRenderer:
         self._flush()
         self._inline_lines = 0
         self._last_frame = None
+        self._last_lines = None
 
     def print_block(self, text: str) -> None:
         """Print a multi-line static output block without corrupting inline HUD."""
@@ -325,6 +896,7 @@ class TerminalRenderer:
         if "\x1b" in payload:
             self._needs_reset = True
         self._last_frame = None
+        self._last_lines = None
 
     def cleanup(self) -> None:
         """Restore terminal cursor, leave alt screen, clear inline HUD, reset SGR.
@@ -337,6 +909,7 @@ class TerminalRenderer:
             self._cursor_hidden = False
             self._needs_reset = False
             self._last_frame = None
+            self._last_lines = None
             return
         was_active = self._in_alt_screen or self._inline_lines > 0 or self._cursor_hidden or self._needs_reset
         if self._in_alt_screen:
@@ -354,6 +927,7 @@ class TerminalRenderer:
             self._write(tail)
             self._flush()
         self._last_frame = None
+        self._last_lines = None
 
     # ------------------------------------------------------------------
     # Live frame render entry point (with differential frame skipping)
@@ -377,6 +951,8 @@ class TerminalRenderer:
 
         if snapshot.theme_name and snapshot.theme_name != self.style.theme.name:
             self.set_theme(snapshot.theme_name)
+        else:
+            self._sync_style_caches()
 
         cols, rows = size if size is not None else self.get_size()
         cols = max(1, int(cols))
@@ -384,18 +960,23 @@ class TerminalRenderer:
         if (cols, rows) != self._last_size:
             self._last_size = (cols, rows)
             self._last_frame = None
+            self._last_lines = None
 
         if snapshot.view_mode == ViewMode.DASHBOARD:
             if not self._in_alt_screen:
                 self.enter_alt_screen()
             lines = self.render_dashboard_lines(snapshot, cols, rows, now=now)
-            body = "\r\n".join(line + _CLEAR_EOL for line in lines)
+            if not force and self._last_frame is not None and lines == self._last_lines:
+                return False
+            body = (_CLEAR_EOL_CRLF.join(lines) + _CLEAR_EOL) if lines else ""
             if not force and body == self._last_frame:
+                self._last_lines = lines
                 return False
             self._write(_SYNC_BEGIN + _CURSOR_HOME + body + _SYNC_END)
             self._flush()
             self._needs_reset = True
             self._last_frame = body
+            self._last_lines = lines
             return True
 
         # COMPACT inline HUD
@@ -403,8 +984,16 @@ class TerminalRenderer:
             self.leave_alt_screen()
 
         lines = self.render_compact_lines(snapshot, cols, rows, now=now)
+        if (
+            not force
+            and self._last_frame is not None
+            and len(lines) == self._inline_lines
+            and lines == self._last_lines
+        ):
+            return False
         frame_key = "\n".join(lines)
         if not force and frame_key == self._last_frame and len(lines) == self._inline_lines:
+            self._last_lines = lines
             return False
 
         prev_n = self._inline_lines
@@ -412,12 +1001,13 @@ class TerminalRenderer:
         if prev_n > 1:
             out.append(f"\x1b[{prev_n - 1}A")
 
+        n_lines = len(lines)
         for idx, line in enumerate(lines):
             out.append("\r" + _CLEAR_EOL + line)
-            if idx + 1 < len(lines):
+            if idx + 1 < n_lines:
                 out.append("\n")
 
-        extra = prev_n - len(lines)
+        extra = prev_n - n_lines
         if extra > 0:
             for _ in range(extra):
                 out.append("\n\r" + _CLEAR_EOL)
@@ -426,9 +1016,10 @@ class TerminalRenderer:
         out.append(_SYNC_END)
         self._write("".join(out))
         self._flush()
-        self._inline_lines = len(lines)
+        self._inline_lines = n_lines
         self._needs_reset = True
         self._last_frame = frame_key
+        self._last_lines = lines
         return True
 
     # ------------------------------------------------------------------
@@ -436,34 +1027,11 @@ class TerminalRenderer:
     # ------------------------------------------------------------------
 
     def _viz_color_fn(self) -> ColorFn | None:
-        if self.capability == ColorCapability.NONE:
-            return None
-        style = self.style
-        peak_hex = style.theme.viz_peak
-
-        def _color(glyph: str, level: float, is_peak: bool) -> str:
-            if is_peak:
-                return style.paint(glyph, fg=peak_hex, bold=True)
-            return style.paint(glyph, fg=style.viz_color(level))
-
-        return _color
+        self._sync_style_caches()
+        return self._cached_viz_color_fn
 
     def _render_mode_pill(self, mode: PlayerMode) -> str:
-        t = self.style.theme
-        label = mode.value.upper()
-        if self.capability == ColorCapability.NONE:
-            return f"[{label}]"
-        if mode == PlayerMode.NORMAL:
-            return self.style.paint(f" {label} ", fg=t.mode_normal_fg, bg=t.mode_normal_bg, bold=True)
-        if mode == PlayerMode.MENU:
-            return self.style.paint(f" {label} ", fg=t.mode_menu_fg, bg=t.mode_menu_bg, bold=True)
-        if mode == PlayerMode.SEARCH:
-            return self.style.paint(f" {label} ", fg=t.mode_search_fg, bg=t.mode_search_bg, bold=True)
-        if mode == PlayerMode.PLAYLIST:
-            return self.style.paint(f" {label} ", fg=t.mode_playlist_fg, bg=t.mode_playlist_bg, bold=True)
-        if mode == PlayerMode.EQ:
-            return self.style.paint(f" {label} ", fg=t.mode_search_fg, bg=t.accent, bold=True)
-        return self.style.paint(f" {label} ", fg=t.mode_normal_fg, bg=t.info, bold=True)
+        return self._mode_pills[mode][0]
 
     def _render_status_toast(self, msg: StatusMessage, now: float | None = None) -> str:
         if not msg.is_visible(now):
@@ -473,52 +1041,316 @@ class TerminalRenderer:
         return self.style.paint(f"{icon} {msg.text}", fg=color, bold=(msg.level == "err"))
 
     def _render_state_icon(self, status: PlaybackStatus) -> str:
-        sym = status.symbol
-        if status == PlaybackStatus.PLAYING:
-            return self.style.paint(sym, fg="success", bold=True)
-        if status == PlaybackStatus.PAUSED:
-            return self.style.paint(sym, fg="warning", bold=True)
-        if status == PlaybackStatus.BUFFERING:
-            return self.style.paint(sym, fg="info", bold=True)
-        return self.style.paint(sym, fg="muted")
+        return self._state_icons[status]
+
+    def _get_vu_table(self, width: int) -> tuple[str, ...]:
+        w = max(2, width)
+        table = self._vu_cache.get(w)
+        if table is not None:
+            return table
+        style = self.style
+        plain = self.capability == ColorCapability.NONE
+        peak_hex = style.theme.viz_peak
+        prefix = style.paint("VU ", fg="muted")
+        filled_cells = [
+            "▰"
+            if plain
+            else style.paint(
+                "▰",
+                fg=peak_hex if ((i + 0.5) / w) >= 0.85 else style.viz_color((i + 0.5) / w),
+            )
+            for i in range(w)
+        ]
+        entries: list[str] = []
+        for filled in range(w + 1):
+            empty_n = w - filled
+            empty_s = (
+                "▱" * empty_n
+                if (plain or empty_n == 0)
+                else style.paint("▱" * empty_n, fg="bar_empty")
+            )
+            entries.append(prefix + "".join(filled_cells[:filled]) + empty_s)
+        table = tuple(entries)
+        if len(self._vu_cache) >= 16:
+            self._vu_cache.clear()
+        self._vu_cache[w] = table
+        return table
 
     def _render_vu_meter(self, level: float, width: int = 8) -> str:
+        self._sync_style_caches()
         w = max(2, width)
-        lvl = _clamp01(level)
-        filled = int(round(lvl * w))
-        parts: list[str] = []
-        for i in range(w):
-            if i < filled:
-                t_pos = (i + 0.5) / w
-                if self.capability == ColorCapability.NONE:
-                    parts.append("▰")
-                else:
-                    c = self.style.theme.viz_peak if t_pos >= 0.85 else self.style.viz_color(t_pos)
-                    parts.append(self.style.paint("▰", fg=c))
-            else:
-                parts.append(self.style.paint("▱", fg="bar_empty"))
-        return self.style.paint("VU ", fg="muted") + "".join(parts)
+        filled = int(round(_clamp01(level) * w))
+        return self._get_vu_table(w)[filled]
 
-    def _render_volume_gauge(self, audio: AudioSettings, *, bar_width: int = 6) -> str:
+    def _vol_gauge_with_width(
+        self, audio: AudioSettings, *, bar_width: int = 6
+    ) -> tuple[str, int]:
         if audio.muted:
-            return self.style.paint("✕ MUTE", fg="error", bold=True)
+            return self._vol_mute_str, 6
         pct = int(round(audio.volume * 100))
+        if bar_width <= 0:
+            bw = 0
+            filled = 0
+        else:
+            bw = bar_width
+            frac = max(0.0, min(1.0, audio.volume / 1.5))
+            filled = int(round(frac * bw))
+        key = (False, pct, bw, filled)
+        cached = self._vol_gauge_cache.get(key)
+        if cached is not None:
+            return cached
         if pct > 150:
             vol_fg = "error"
         elif pct > 100:
             vol_fg = "warning"
         else:
             vol_fg = "success"
-        label = self.style.paint(f"♪ {pct:3d}%", fg=vol_fg, bold=(pct > 100))
-        if bar_width <= 0:
-            return label
-        frac = max(0.0, min(1.0, audio.volume / 1.5))
-        filled = int(round(frac * bar_width))
-        bar = (
-            self.style.paint("━" * filled, fg=vol_fg)
-            + self.style.paint("─" * (bar_width - filled), fg="bar_empty")
+        label_plain = f"♪ {pct:3d}%"
+        label = self.style.paint(label_plain, fg=vol_fg, bold=(pct > 100))
+        if bw <= 0:
+            res = (label, len(label_plain))
+        else:
+            empty = bw - filled
+            bar = (
+                (self.style.paint("━" * filled, fg=vol_fg) if filled else "")
+                + (self.style.paint("─" * empty, fg="bar_empty") if empty else "")
+            )
+            res = (f"{label} {bar}", len(label_plain) + 1 + bw)
+        if len(self._vol_gauge_cache) >= 256:
+            self._vol_gauge_cache.clear()
+        self._vol_gauge_cache[key] = res
+        return res
+
+    def _render_volume_gauge(self, audio: AudioSettings, *, bar_width: int = 6) -> str:
+        return self._vol_gauge_with_width(audio, bar_width=bar_width)[0]
+
+    def _get_progress_bar_table(self, width: int, show_knob: bool) -> _ProgressBarTable:
+        key = (width, show_knob)
+        tbl = self._progress_bar_tables.get(key)
+        if tbl is not None:
+            return tbl
+
+        t = self.style.theme
+        plain = self.capability == ColorCapability.NONE
+        fill_ch = "━" if show_knob else "█"
+        empty_ch = "─" if show_knob else "░"
+        loop_empty_ch = empty_ch if plain else "╌"
+
+        if plain:
+            filled_cells = (fill_ch,) * width
+            filled_prefixes = tuple(fill_ch * k for k in range(width + 1))
+            empty_runs = tuple(empty_ch * k for k in range(width + 1))
+            knob_cell = "●"
+            a_cell = "["
+            b_cell = "]"
+            loop_filled_cell = fill_ch
+            loop_empty_cell = empty_ch
+            empty_cell = empty_ch
+            loop_filled_prefix = ""
+            loop_empty_prefix = ""
+            empty_prefix = ""
+        else:
+            r1, g1, b1 = hex_to_rgb(t.bar_filled)
+            r2, g2, b2 = hex_to_rgb(t.secondary)
+            r3, g3, b3 = hex_to_rgb(t.accent)
+            dr12, dg12, db12 = r2 - r1, g2 - g1, b2 - b1
+            dr23, dg23, db23 = r3 - r2, g3 - g2, b3 - b2
+            denom = max(1, width - 1)
+
+            cell_prefixes: list[str] = []
+            cells_list: list[str] = []
+            for i in range(width):
+                pos_t = i / denom
+                if pos_t <= 0.0:
+                    r, g, b = r1, g1, b1
+                elif pos_t >= 1.0:
+                    r, g, b = r3, g3, b3
+                elif pos_t <= 0.5:
+                    u = pos_t * 2.0
+                    r = int(r1 + dr12 * u + 0.5)
+                    g = int(g1 + dg12 * u + 0.5)
+                    b = int(b1 + db12 * u + 0.5)
+                else:
+                    u = (pos_t - 0.5) * 2.0
+                    r = int(r2 + dr23 * u + 0.5)
+                    g = int(g2 + dg23 * u + 0.5)
+                    b = int(b2 + db23 * u + 0.5)
+                pref = self._rgb_fg_prefix(r, g, b)
+                cell_prefixes.append(pref)
+                cells_list.append(f"{pref}{fill_ch}{ANSI_RESET}" if pref else fill_ch)
+
+            # Build run-coalesced filled prefixes so identical adjacent SGR codes merge
+            prefixes_list: list[str] = [""]
+            acc_parts: list[str] = []
+            prev_pref: str | None = None
+            run_len = 0
+            for i in range(width):
+                pref = cell_prefixes[i]
+                if pref == prev_pref:
+                    run_len += 1
+                else:
+                    if run_len > 0 and prev_pref is not None:
+                        acc_parts.append(
+                            f"{prev_pref}{fill_ch * run_len}{ANSI_RESET}"
+                            if prev_pref
+                            else (fill_ch * run_len)
+                        )
+                    prev_pref = pref
+                    run_len = 1
+                tail = (
+                    f"{prev_pref}{fill_ch * run_len}{ANSI_RESET}"
+                    if prev_pref
+                    else (fill_ch * run_len)
+                )
+                prefixes_list.append("".join(acc_parts) + tail)
+
+            filled_cells = tuple(cells_list)
+            filled_prefixes = tuple(prefixes_list)
+            empty_prefix = self._sgr_prefix(t.bar_empty)
+            empty_runs = tuple(
+                ""
+                if k == 0
+                else (f"{empty_prefix}{empty_ch * k}{ANSI_RESET}" if empty_prefix else empty_ch * k)
+                for k in range(width + 1)
+            )
+            knob_cell = self.style.paint("●", fg=t.bar_knob, bold=True)
+            a_cell = self.style.paint("[", fg=t.loop_marker, bold=True)
+            b_cell = self.style.paint("]", fg=t.loop_marker, bold=True)
+            loop_filled_prefix = self._sgr_prefix(t.loop_marker)
+            loop_empty_prefix = loop_filled_prefix
+            loop_filled_cell = (
+                f"{loop_filled_prefix}{fill_ch}{ANSI_RESET}" if loop_filled_prefix else fill_ch
+            )
+            loop_empty_cell = (
+                f"{loop_empty_prefix}{loop_empty_ch}{ANSI_RESET}"
+                if loop_empty_prefix
+                else loop_empty_ch
+            )
+            empty_cell = empty_runs[1]
+
+        tbl = _ProgressBarTable(
+            width=width,
+            show_knob=show_knob,
+            plain=plain,
+            filled_cells=filled_cells,
+            filled_prefixes=filled_prefixes,
+            empty_runs=empty_runs,
+            knob_cell=knob_cell,
+            a_cell=a_cell,
+            b_cell=b_cell,
+            loop_filled_cell=loop_filled_cell,
+            loop_empty_cell=loop_empty_cell,
+            empty_cell=empty_cell,
+            loop_filled_prefix=loop_filled_prefix,
+            loop_empty_prefix=loop_empty_prefix,
+            empty_prefix=empty_prefix,
+            fill_ch=fill_ch,
+            empty_ch=empty_ch,
+            loop_empty_ch=loop_empty_ch,
         )
-        return f"{label} {bar}"
+        if len(self._progress_bar_tables) >= 32:
+            self._progress_bar_tables.clear()
+        self._progress_bar_tables[key] = tbl
+        return tbl
+
+    def _render_progress_bar_quantized(
+        self,
+        w: int,
+        show_knob: bool,
+        filled_count: int,
+        knob_pos: int,
+        a_idx: int | None,
+        b_idx: int | None,
+    ) -> str:
+        tbl = self._get_progress_bar_table(w, show_knob)
+        if a_idx is None and b_idx is None:
+            if knob_pos >= 0:
+                return (
+                    tbl.filled_prefixes[knob_pos]
+                    + tbl.knob_cell
+                    + tbl.empty_runs[w - 1 - knob_pos]
+                )
+            return tbl.filled_prefixes[filled_count] + tbl.empty_runs[w - filled_count]
+
+        ck = (w, show_knob, filled_count, knob_pos, a_idx, b_idx)
+        cached = self._progress_bar_cache.get(ck)
+        if cached is not None:
+            return cached
+
+        lo_loop = min(a_idx, b_idx) if (a_idx is not None and b_idx is not None) else -1
+        hi_loop = max(a_idx, b_idx) if (a_idx is not None and b_idx is not None) else -2
+        cells: list[str] = []
+        plain = tbl.plain
+        filled_cells = tbl.filled_cells
+        i = 0
+        while i < w:
+            if i == knob_pos:
+                cells.append(tbl.knob_cell)
+                i += 1
+            elif a_idx is not None and i == a_idx:
+                cells.append(tbl.a_cell)
+                i += 1
+            elif b_idx is not None and i == b_idx:
+                cells.append(tbl.b_cell)
+                i += 1
+            elif i < filled_count:
+                if lo_loop <= i <= hi_loop:
+                    # Coalesce contiguous loop-filled run
+                    start = i
+                    i += 1
+                    while (
+                        i < filled_count
+                        and i <= hi_loop
+                        and i != knob_pos
+                        and i != a_idx
+                        and i != b_idx
+                    ):
+                        i += 1
+                    run_n = i - start
+                    if plain or not tbl.loop_filled_prefix:
+                        cells.append(tbl.fill_ch * run_n)
+                    else:
+                        cells.append(f"{tbl.loop_filled_prefix}{tbl.fill_ch * run_n}{ANSI_RESET}")
+                else:
+                    cells.append(filled_cells[i])
+                    i += 1
+            else:
+                if lo_loop <= i <= hi_loop:
+                    start = i
+                    i += 1
+                    while (
+                        i < w
+                        and i <= hi_loop
+                        and i != knob_pos
+                        and i != a_idx
+                        and i != b_idx
+                    ):
+                        i += 1
+                    run_n = i - start
+                    if plain or not tbl.loop_empty_prefix:
+                        cells.append(tbl.loop_empty_ch * run_n)
+                    else:
+                        cells.append(
+                            f"{tbl.loop_empty_prefix}{tbl.loop_empty_ch * run_n}{ANSI_RESET}"
+                        )
+                else:
+                    start = i
+                    i += 1
+                    while (
+                        i < w
+                        and not (lo_loop <= i <= hi_loop)
+                        and i != knob_pos
+                        and i != a_idx
+                        and i != b_idx
+                    ):
+                        i += 1
+                    cells.append(tbl.empty_runs[i - start])
+
+        res = "".join(cells)
+        if len(self._progress_bar_cache) >= 64:
+            self._progress_bar_cache.clear()
+        self._progress_bar_cache[ck] = res
+        return res
 
     def _render_progress_bar(
         self,
@@ -529,6 +1361,7 @@ class TerminalRenderer:
         duration_ns: int | None = None,
         show_knob: bool = True,
     ) -> str:
+        self._sync_style_caches()
         w = max(4, width)
         f = _clamp01(frac)
         knob_pos = min(w - 1, int(f * (w - 1) + 0.5)) if show_knob and w >= 6 else -1
@@ -542,43 +1375,9 @@ class TerminalRenderer:
             if loop.end_ns is not None:
                 b_idx = max(0, min(w - 1, int((loop.end_ns / duration_ns) * (w - 1) + 0.5)))
 
-        t = self.style.theme
-        plain = self.capability == ColorCapability.NONE
-        cells: list[str] = []
-        for i in range(w):
-            in_loop = (
-                a_idx is not None
-                and b_idx is not None
-                and min(a_idx, b_idx) <= i <= max(a_idx, b_idx)
-            )
-            if i == knob_pos:
-                ch = "●"
-                cells.append(ch if plain else self.style.paint(ch, fg=t.bar_knob, bold=True))
-            elif a_idx is not None and i == a_idx:
-                ch = "["
-                cells.append(ch if plain else self.style.paint(ch, fg=t.loop_marker, bold=True))
-            elif b_idx is not None and i == b_idx:
-                ch = "]"
-                cells.append(ch if plain else self.style.paint(ch, fg=t.loop_marker, bold=True))
-            elif i < filled_count:
-                ch = "━" if show_knob else "█"
-                if plain:
-                    cells.append(ch)
-                elif in_loop:
-                    cells.append(self.style.paint(ch, fg=t.loop_marker))
-                else:
-                    pos_t = i / max(1, w - 1)
-                    grad = self.style.gradient_color(pos_t, t.bar_filled, t.secondary, t.accent)
-                    cells.append(self.style.paint(ch, fg=grad))
-            else:
-                ch = "─" if show_knob else "░"
-                if plain:
-                    cells.append(ch)
-                elif in_loop:
-                    cells.append(self.style.paint("╌", fg=t.loop_marker))
-                else:
-                    cells.append(self.style.paint(ch, fg=t.bar_empty))
-        return "".join(cells)
+        return self._render_progress_bar_quantized(
+            w, show_knob, filled_count, knob_pos, a_idx, b_idx
+        )
 
     def _render_input_widget(
         self,
@@ -588,11 +1387,18 @@ class TerminalRenderer:
         max_width: int,
         *,
         force_slash: bool = False,
+        prompt: str | None = None,
+        prompt_fg: str = "primary",
     ) -> str:
         """Render styled command/search prompt with visible cursor and ghost hint."""
         if max_width <= 2:
             return ""
-        if force_slash:
+        if prompt is not None:
+            prompt_plain = prompt
+            prompt_styled = self.style.paint(prompt, fg=prompt_fg, bold=True)
+            body = buf
+            cur = max(0, min(cursor, len(body)))
+        elif force_slash:
             prompt_plain = "/ "
             prompt_styled = self.style.paint("/", fg="accent", bold=True) + " "
             body = buf
@@ -613,24 +1419,23 @@ class TerminalRenderer:
             body = buf
             cur = max(0, min(cursor, len(body)))
 
-        avail = max(1, max_width - cell_width(prompt_plain))
-        # Window body horizontally so cursor is always visible
+        avail = max(1, max_width - _plain_width(prompt_plain))
         before = body[:cur]
         at_cur = body[cur : cur + 1]
         after = body[cur + 1 :] if at_cur else ""
 
-        # Trim left of `before` if it would push cursor past avail - 1
-        while cell_width(before) > max(0, avail - 2) and before:
+        max_before = max(0, avail - 2)
+        while _plain_width(before) > max_before and before:
             before = before[1:]
 
-        used = cell_width(before)
+        used = _plain_width(before)
         if at_cur:
             cursor_glyph = (
                 self.style.paint(at_cur, fg="mode_normal_fg", bg="primary", bold=True)
                 if self.capability != ColorCapability.NONE
                 else at_cur
             )
-            used += cell_width(at_cur)
+            used += _plain_width(at_cur)
         else:
             cursor_glyph = (
                 self.style.paint("▏", fg="primary", bold=True)
@@ -641,7 +1446,7 @@ class TerminalRenderer:
 
         rem = max(0, avail - used)
         after_fit = truncate_cells(after, rem, ellipsis="") if rem > 0 and after else ""
-        rem -= cell_width(after_fit)
+        rem -= _plain_width(after_fit)
 
         hint_styled = ""
         if hint and not after and rem > 0:
@@ -667,6 +1472,8 @@ class TerminalRenderer:
         title_right: str = "",
         border_fg: str = "border",
         title_fg: str = "primary",
+        pre_fitted: bool = False,
+        title_right_w: int | None = None,
     ) -> list[str]:
         """Render a rounded Unicode panel box with exact visual width *width*."""
         if width < 4:
@@ -674,41 +1481,79 @@ class TerminalRenderer:
         inner_w = width - 2
         b_col = border_fg
 
-        # Top border: ╭─ Title ──────── Right ─╮
-        tl_text = f" {title_left} " if title_left else ""
-        tr_text = f" {title_right} " if title_right else ""
-        tl_w = cell_width(tl_text)
-        tr_w = cell_width(tr_text)
-
-        if tl_w + tr_w + 2 > inner_w:
-            if tr_w > 0 and inner_w > tl_w + 3:
-                tr_text = truncate_cells(tr_text, inner_w - tl_w - 2)
-                tr_w = cell_width(tr_text)
-            else:
-                tr_text = ""
+        # Top border (cached by exact parameters)
+        top_key = (title_left, title_right, width, b_col, title_fg)
+        top_line = self._box_top_cache.get(top_key)
+        if top_line is None:
+            tl_text = f" {title_left} " if title_left else ""
+            tr_text = f" {title_right} " if title_right else ""
+            tl_w = _plain_width(tl_text) if tl_text else 0
+            if not tr_text:
                 tr_w = 0
-                tl_text = truncate_cells(tl_text, max(0, inner_w - 2))
-                tl_w = cell_width(tl_text)
+            elif title_right_w is not None:
+                tr_w = title_right_w + 2
+            else:
+                tr_w = cell_width(tr_text)
 
-        left_bar = "─" if tl_w else ""
-        right_bar = "─" if tr_w else ""
-        mid_len = max(0, inner_w - len(left_bar) - tl_w - tr_w - len(right_bar))
-        top_line = (
-            self.style.paint("╭" + left_bar, fg=b_col)
-            + (self.style.paint(tl_text, fg=title_fg, bold=True) if tl_text else "")
-            + self.style.paint("─" * mid_len, fg=b_col)
-            + (tr_text if "\x1b" in tr_text else self.style.paint(tr_text, fg="text_dim"))
-            + self.style.paint(right_bar + "╮", fg=b_col)
-        )
-        rows = [_fit_cells(top_line, width)]
+            if tl_w + tr_w + 2 > inner_w:
+                if tr_w > 0 and inner_w > tl_w + 3:
+                    tr_text = truncate_cells(tr_text, inner_w - tl_w - 2)
+                    tr_w = cell_width(tr_text)
+                else:
+                    tr_text = ""
+                    tr_w = 0
+                    tl_text = truncate_cells(tl_text, max(0, inner_w - 2))
+                    tl_w = cell_width(tl_text)
 
-        vl = self.style.paint("│", fg=b_col)
-        for line in body_lines:
-            fitted = _fit_cells(line, inner_w, pad=True)
-            rows.append(f"{vl}{fitted}{vl}")
+            left_bar = "─" if tl_w else ""
+            right_bar = "─" if tr_w else ""
+            mid_len = max(0, inner_w - len(left_bar) - tl_w - tr_w - len(right_bar))
+            raw_top = (
+                self.style.paint("╭" + left_bar, fg=b_col)
+                + (self.style.paint(tl_text, fg=title_fg, bold=True) if tl_text else "")
+                + self.style.paint("─" * mid_len, fg=b_col)
+                + (tr_text if "\x1b" in tr_text else self.style.paint(tr_text, fg="text_dim"))
+                + self.style.paint(right_bar + "╮", fg=b_col)
+            )
+            if len(left_bar) + tl_w + mid_len + tr_w + len(right_bar) == inner_w:
+                top_line = raw_top
+            else:
+                top_line = _fit_cells(raw_top, width)
+            if len(self._box_top_cache) >= 128:
+                self._box_top_cache.clear()
+            self._box_top_cache[top_key] = top_line
 
-        bot_line = self.style.paint("╰" + ("─" * inner_w) + "╯", fg=b_col)
-        rows.append(_fit_cells(bot_line, width))
+        vl = self._box_vl_cache.get(b_col)
+        if vl is None:
+            vl = self.style.paint("│", fg=b_col)
+            self._box_vl_cache[b_col] = vl
+
+        bot_key = (width, b_col)
+        bot_line = self._box_bot_cache.get(bot_key)
+        if bot_line is None:
+            bot_line = self.style.paint("╰" + ("─" * inner_w) + "╯", fg=b_col)
+            if len(self._box_bot_cache) >= 64:
+                self._box_bot_cache.clear()
+            self._box_bot_cache[bot_key] = bot_line
+
+        rows: list[str] = [top_line]
+        if pre_fitted:
+            rows.extend(f"{vl}{line}{vl}" for line in body_lines)
+        else:
+            blank_row = self._box_blank_cache.get(bot_key)
+            if blank_row is None:
+                blank_row = f"{vl}{' ' * inner_w}{vl}"
+                if len(self._box_blank_cache) >= 64:
+                    self._box_blank_cache.clear()
+                self._box_blank_cache[bot_key] = blank_row
+            for line in body_lines:
+                if not line:
+                    rows.append(blank_row)
+                else:
+                    fitted = _fit_cells(line, inner_w, pad=True)
+                    rows.append(f"{vl}{fitted}{vl}")
+
+        rows.append(bot_line)
         return rows
 
     # ------------------------------------------------------------------
@@ -724,8 +1569,15 @@ class TerminalRenderer:
         now: float | None = None,
     ) -> list[str]:
         """Build 2–3 inline HUD lines guaranteed to fit within ``(width, height)``."""
+        self._sync_style_caches()
         w = max(1, int(width))
         h = max(1, int(height))
+
+        if now is None and (
+            (snapshot.timer.active and snapshot.timer.mode == "time")
+            or bool(snapshot.message.text)
+        ):
+            now = time.monotonic()
 
         lines: list[str] = [self._compact_line1(snapshot, w, now=now)]
 
@@ -736,7 +1588,7 @@ class TerminalRenderer:
         if len(lines) < h:
             lines.append(self._compact_bottom_line(snapshot, w, now=now))
 
-        return [_fit_cells(line, w) for line in lines[:h]]
+        return lines[:h]
 
     def _compact_line1(
         self, snapshot: PlayerSnapshot, width: int, *, now: float | None = None
@@ -746,115 +1598,289 @@ class TerminalRenderer:
         frac = min(1.0, pos / dur) if dur and dur > 0 else 0.0
         pct = int(round(frac * 100))
 
-        state_s = self._render_state_icon(snapshot.status)
-        time_plain = f"{format_time(pos)}/{format_time(dur)}"
+        pos_txt = _format_time_cached(pos)
+        dur_txt = _format_time_cached(dur)
+        time_len = len(pos_txt) + 1 + len(dur_txt)
+
+        tmr = _format_timer_short(snapshot.timer, now)
+        eq_nf = _is_eq_non_flat(snapshot.audio)
+        track = snapshot.track
+        track_fav = bool(track is not None and track.favorite)
+        title_raw = track.display_label if track is not None else "No track"
+        total = max(0, snapshot.total_tracks)
+        loop = snapshot.loop
+
+        # Compute badge plain widths without ANSI stripping
+        badge_count = 0
+        badge_plain_w = 0
+        if snapshot.shuffle:
+            badge_count += 1
+            badge_plain_w += 1
+        if snapshot.repeat != RepeatMode.OFF:
+            badge_count += 1
+            badge_plain_w += len(snapshot.repeat.symbol)
+        if snapshot.queue_len > 0:
+            q_txt = f"Q:{snapshot.queue_len}"
+            badge_count += 1
+            badge_plain_w += len(q_txt)
+        else:
+            q_txt = ""
+        if abs(snapshot.audio.speed - 1.0) >= 0.005:
+            spd_txt = f"{snapshot.audio.speed:g}x"
+            badge_count += 1
+            badge_plain_w += len(spd_txt)
+        else:
+            spd_txt = ""
+        if eq_nf:
+            badge_count += 1
+            badge_plain_w += 2
+        if track_fav:
+            badge_count += 1
+            badge_plain_w += 1
+        if tmr:
+            badge_count += 1
+            badge_plain_w += len(tmr)
+        if loop.has_a or loop.has_b:
+            ab_tag = "A-B" if loop.active else ("A·" if loop.has_a else "·B")
+            badge_count += 1
+            badge_plain_w += len(ab_tag) + 2
+        else:
+            ab_tag = ""
+
+        idx_text = f"{snapshot.track_index + 1}/{total}" if total > 0 else "0/0"
+        badge_w_full = badge_plain_w + max(0, badge_count - 1)
+        if width < 48:
+            bar_w = max(5, min(10, width - time_len - len(idx_text) - 18))
+        else:
+            bar_w = max(8, min(24, width - time_len - len(idx_text) - badge_w_full - 30))
+
+        show_bar = bar_w >= 4 and width >= 34
+        if show_bar:
+            bw_eff = max(4, bar_w)
+            filled_count = int(frac * bw_eff)
+            a_idx: int | None = None
+            b_idx: int | None = None
+            if dur and dur > 0:
+                if loop.start_ns is not None:
+                    a_idx = max(0, min(bw_eff - 1, int((loop.start_ns / dur) * (bw_eff - 1) + 0.5)))
+                if loop.end_ns is not None:
+                    b_idx = max(0, min(bw_eff - 1, int((loop.end_ns / dur) * (bw_eff - 1) + 0.5)))
+        else:
+            bw_eff = 0
+            filled_count = 0
+            a_idx = None
+            b_idx = None
+
+        key = (
+            width,
+            snapshot.status,
+            pos_txt,
+            dur_txt,
+            pct,
+            show_bar,
+            bw_eff,
+            filled_count,
+            a_idx,
+            b_idx,
+            snapshot.shuffle,
+            snapshot.repeat,
+            q_txt,
+            spd_txt,
+            eq_nf,
+            track_fav,
+            tmr,
+            ab_tag,
+            idx_text,
+            title_raw,
+        )
+        cached = self._cache_compact_l1
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        state_s = self._state_icons[snapshot.status]
         time_s = (
-            self.style.paint(format_time(pos), fg="info")
+            self.style.paint(pos_txt, fg="info")
             + self.style.paint("/", fg="muted")
-            + self.style.paint(format_time(dur), fg="text_dim")
+            + self.style.paint(dur_txt, fg="text_dim")
         )
 
-        # Compact status badges
         badges: list[str] = []
+        badge_ws: list[int] = []
         if snapshot.shuffle:
-            badges.append(self.style.paint("⤨", fg="info"))
-        if snapshot.repeat != RepeatMode.OFF:
-            badges.append(self.style.paint(snapshot.repeat.symbol, fg="accent"))
-        if snapshot.queue_len > 0:
-            badges.append(self.style.paint(f"Q:{snapshot.queue_len}", fg="secondary"))
-        if abs(snapshot.audio.speed - 1.0) >= 0.005:
-            badges.append(self.style.paint(f"{snapshot.audio.speed:g}x", fg="warning"))
-        if _is_eq_non_flat(snapshot.audio):
-            badges.append(self.style.paint("EQ", fg="accent"))
-        if snapshot.track is not None and snapshot.track.favorite:
-            badges.append(self.style.paint("★", fg="favorite"))
-        tmr = _format_timer_short(snapshot.timer, now)
+            badges.append(self._badge_shuffle_cmp)
+            badge_ws.append(1)
+        if snapshot.repeat == RepeatMode.ALL:
+            badges.append(self._badge_rep_all_cmp)
+            badge_ws.append(len(RepeatMode.ALL.symbol))
+        elif snapshot.repeat == RepeatMode.ONE:
+            badges.append(self._badge_rep_one_cmp)
+            badge_ws.append(len(RepeatMode.ONE.symbol))
+        if q_txt:
+            badges.append(self.style.paint(q_txt, fg="secondary"))
+            badge_ws.append(len(q_txt))
+        if spd_txt:
+            badges.append(self.style.paint(spd_txt, fg="warning"))
+            badge_ws.append(len(spd_txt))
+        if eq_nf:
+            badges.append(self._badge_eq_cmp)
+            badge_ws.append(2)
+        if track_fav:
+            badges.append(self._sym_fav)
+            badge_ws.append(1)
         if tmr:
             badges.append(self.style.paint(tmr, fg="warning"))
-        if snapshot.loop.has_a or snapshot.loop.has_b:
-            ab_tag = "A-B" if snapshot.loop.active else ("A·" if snapshot.loop.has_a else "·B")
+            badge_ws.append(len(tmr))
+        if ab_tag:
             badges.append(self.style.paint(f"[{ab_tag}]", fg="loop_marker"))
+            badge_ws.append(len(ab_tag) + 2)
 
-        total = max(0, snapshot.total_tracks)
-        idx_text = f"{snapshot.track_index + 1}/{total}" if total > 0 else "0/0"
         idx_s = self.style.paint(idx_text, fg="primary")
         pct_s = self.style.paint(f"{pct:3d}%", fg="secondary")
 
-        # Adapt bar & badges smoothly to narrow widths
         if width < 48:
-            bar_w = max(5, min(10, width - len(time_plain) - len(idx_text) - 18))
-            badge_str = " ".join(badges[:2])
+            used_badges = badges[:2]
+            used_badge_ws = badge_ws[:2]
         else:
-            badge_str = " ".join(badges)
-            badge_w = cell_width(badge_str)
-            bar_w = max(8, min(24, width - len(time_plain) - len(idx_text) - badge_w - 30))
+            used_badges = badges
+            used_badge_ws = badge_ws
+        badge_str = " ".join(used_badges)
+        badge_str_w = sum(used_badge_ws) + max(0, len(used_badge_ws) - 1)
 
         bar_s = (
-            self._render_progress_bar(
-                frac, bar_w, loop=snapshot.loop, duration_ns=dur, show_knob=False
-            )
-            if bar_w >= 4 and width >= 34
+            self._render_progress_bar_quantized(bw_eff, False, filled_count, -1, a_idx, b_idx)
+            if show_bar
             else ""
         )
 
         prefix_parts = [state_s, time_s]
+        prefix_w = 1 + 2 + time_len
         if bar_s:
             prefix_parts.append(bar_s)
+            prefix_w += 2 + bw_eff
         if width >= 44:
             prefix_parts.append(pct_s)
+            prefix_w += 2 + 4
         if badge_str:
             prefix_parts.append(badge_str)
+            prefix_w += 2 + badge_str_w
         prefix_parts.append(idx_s)
+        prefix_w += 2 + len(idx_text)
         prefix = "  ".join(prefix_parts)
 
-        title_raw = snapshot.track.display_label if snapshot.track is not None else "No track"
-        rem = width - cell_width(prefix) - 2
+        rem = width - prefix_w - 2
         if rem >= 4:
             title_fit = truncate_cells(title_raw, rem)
-            return f"{prefix}  {self.style.paint(title_fit, fg='text', bold=True)}"
-        return _fit_cells(prefix, width)
+            res = f"{prefix}  {self.style.paint(title_fit, fg='text', bold=True)}"
+        else:
+            res = _fit_cells(prefix, width)
+
+        self._cache_compact_l1 = (key, res)
+        return res
 
     def _compact_viz_line(self, snapshot: PlayerSnapshot, width: int) -> str:
-        vol_s = self._render_volume_gauge(
-            snapshot.audio, bar_width=5 if width >= 56 else 0
+        vol_bar_w = 5 if width >= 56 else 0
+        vu_w = 6 if width >= 52 else 4
+        vu_filled = int(round(_clamp01(snapshot.vu_level) * vu_w))
+        vol_s, vol_w = self._vol_gauge_with_width(snapshot.audio, bar_width=vol_bar_w)
+
+        key = (
+            width,
+            snapshot.visualizer,
+            snapshot.spectrum_bars,
+            snapshot.spectrum_peaks,
+            vu_filled,
+            vol_s,
         )
-        vu_s = self._render_vu_meter(snapshot.vu_level, width=6 if width >= 52 else 4)
+        cached = self._cache_compact_viz
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        vu_s = self._get_vu_table(vu_w)[vu_filled]
         right = f"{vu_s}  {vol_s}"
-        right_w = cell_width(right)
+        right_w = (3 + vu_w) + 2 + vol_w
         spec_w = max(6, width - right_w - 3)
         bars = _resample_values(snapshot.spectrum_bars, spec_w)
-        peaks = (
-            _resample_values(snapshot.spectrum_peaks, spec_w)
-            if snapshot.spectrum_peaks
-            else bars
-        )
+        if snapshot.spectrum_peaks:
+            peaks = (
+                bars
+                if snapshot.spectrum_peaks is snapshot.spectrum_bars
+                else _resample_values(snapshot.spectrum_peaks, spec_w)
+            )
+        else:
+            peaks = bars
+        render_single_row, _ = _get_spectrum_renderers()
         spec_s = render_single_row(
             bars,
             peaks,
             style=snapshot.visualizer,
-            color_fn=self._viz_color_fn(),
+            color_fn=self._cached_viz_color_fn,
         )
-        return _join_lr(spec_s, right, width, min_gap=2)
+        if snapshot.visualizer != VisualizerStyle.OFF and width >= right_w + 9:
+            res = f"{spec_s}   {right}"
+        else:
+            res = _join_lr(spec_s, right, width, min_gap=2)
+        self._cache_compact_viz = (key, res)
+        return res
 
     def _compact_bottom_line(
         self, snapshot: PlayerSnapshot, width: int, *, now: float | None = None
     ) -> str:
-        pill = self._render_mode_pill(snapshot.mode)
-        pill_w = cell_width(pill)
-        avail = max(0, width - pill_w - 2)
+        mode = snapshot.mode
+        msg = snapshot.message
+        toast_key = (msg.text, msg.level) if msg.is_visible(now) else None
 
-        if snapshot.mode == PlayerMode.NORMAL and snapshot.input_buffer:
+        if mode == PlayerMode.NORMAL and snapshot.input_buffer:
+            mode_key: Any = (
+                "in",
+                snapshot.input_buffer,
+                snapshot.cursor_pos,
+                snapshot.completion_hint,
+            )
+        elif mode == PlayerMode.SEARCH:
+            mode_key = ("srch", snapshot.search_query, len(snapshot.search_matches))
+        elif mode == PlayerMode.SPOTIFY:
+            phase = snapshot.spotify_phase or "input"
+            if phase == "input":
+                mode_key = (
+                    "sp_in",
+                    snapshot.input_buffer,
+                    snapshot.cursor_pos,
+                    snapshot.spotify_error,
+                    toast_key,
+                )
+            elif phase == "working":
+                mode_key = ("sp_wk", snapshot.spotify_progress, toast_key)
+            elif phase == "choice":
+                mode_key = ("sp_ch", snapshot.spotify_summary, toast_key)
+            else:
+                mode_key = ("sp_other", phase)
+        else:
+            mode_key = ("std", toast_key)
+
+        key = (width, mode, mode_key)
+        cached = self._cache_compact_bot
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        pill, pill_w = self._mode_pills[mode]
+        avail = width - pill_w - 2
+        if avail <= 0:
+            res = _fit_cells(pill, width) if pill_w > width else pill
+            self._cache_compact_bot = (key, res)
+            return res
+
+        if mode == PlayerMode.NORMAL and snapshot.input_buffer:
             inp = self._render_input_widget(
                 snapshot.input_buffer,
                 snapshot.cursor_pos,
                 snapshot.completion_hint,
                 avail,
             )
-            return f"{pill}  {inp}"
-
-        if snapshot.mode == PlayerMode.SEARCH:
-            mcount = self.style.paint(f"({len(snapshot.search_matches)})", fg="info")
-            q_avail = max(4, avail - cell_width(mcount) - 2)
+            res = f"{pill}  {inp}"
+        elif mode == PlayerMode.SEARCH:
+            mcount_txt = f"({len(snapshot.search_matches)})"
+            mcount = self.style.paint(mcount_txt, fg="info")
+            q_avail = max(4, avail - len(mcount_txt) - 2)
             inp = self._render_input_widget(
                 snapshot.search_query,
                 len(snapshot.search_query),
@@ -862,37 +1888,68 @@ class TerminalRenderer:
                 q_avail,
                 force_slash=True,
             )
-            return f"{pill}  {inp}  {mcount}"
-
-        if snapshot.mode == PlayerMode.SPOTIFY:
-            if snapshot.spotify_phase == "input":
+            res = _fit_cells(f"{pill}  {inp}  {mcount}", width)
+        elif mode == PlayerMode.SPOTIFY:
+            phase = snapshot.spotify_phase or "input"
+            if phase == "input":
                 if snapshot.input_buffer:
+                    parsed = _get_parse_spotify_url()(snapshot.input_buffer)
+                    if parsed is not None:
+                        tag_txt = f"[{parsed[0]}]"
+                        tag = self.style.paint(tag_txt, fg="success", bold=True)
+                        tag_w = len(tag_txt) + 2
+                    else:
+                        tag = ""
+                        tag_w = 0
+                    inp_avail = max(4, avail - tag_w)
                     inp = self._render_input_widget(
                         snapshot.input_buffer,
                         snapshot.cursor_pos,
                         "",
-                        avail,
+                        inp_avail,
+                        prompt="♪ ",
+                        prompt_fg="success",
                     )
-                    return f"{pill}  {inp}"
-                hint = self._mode_hint_text(PlayerMode.SPOTIFY, compact=True)
-                if avail >= 10:
-                    return f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
-            toast = self._render_status_toast(snapshot.message, now=now)
-            if toast:
-                return f"{pill}  {_fit_cells(toast, avail)}"
-            hint = self._mode_hint_text(PlayerMode.SPOTIFY, compact=True)
-            if avail >= 10:
-                return f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
-            return pill
+                    res = _fit_cells(f"{pill}  {inp}  {tag}" if tag else f"{pill}  {inp}", width)
+                elif snapshot.spotify_error:
+                    err_s = self.style.paint(f"✖ {snapshot.spotify_error}", fg="error", bold=True)
+                    res = f"{pill}  {_fit_cells(err_s, avail)}"
+                elif toast_key is not None:
+                    toast = self._render_status_toast(msg, now=now)
+                    res = f"{pill}  {_fit_cells(toast, avail)}"
+                else:
+                    hint = self._mode_hint_text(PlayerMode.SPOTIFY, compact=True)
+                    if avail >= 10:
+                        res = f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
+                    else:
+                        res = pill
+            elif phase == "working":
+                prog = snapshot.spotify_progress or (
+                    msg.text if toast_key is not None else "Resolving Spotify link…"
+                )
+                res = f"{pill}  {_fit_cells(self.style.paint(f'▸ {prog}', fg='info', bold=True), avail)}"
+            elif phase == "choice":
+                summary = snapshot.spotify_summary or (
+                    msg.text if toast_key is not None else "Spotify ready"
+                )
+                choice_s = self.style.paint(
+                    f"✔ {summary} · r:replace a:add Esc:cancel", fg="success", bold=True
+                )
+                res = f"{pill}  {_fit_cells(choice_s, avail)}"
+            else:
+                res = pill
+        elif toast_key is not None:
+            toast = self._render_status_toast(msg, now=now)
+            res = f"{pill}  {_fit_cells(toast, avail)}"
+        else:
+            hint = self._mode_hint_text(mode, compact=True)
+            if hint and avail >= 10:
+                res = f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
+            else:
+                res = pill
 
-        toast = self._render_status_toast(snapshot.message, now=now)
-        if toast:
-            return f"{pill}  {_fit_cells(toast, avail)}"
-
-        hint = self._mode_hint_text(snapshot.mode, compact=True)
-        if hint and avail >= 10:
-            return f"{pill}  {_fit_cells(self.style.paint(hint, fg='muted'), avail)}"
-        return pill
+        self._cache_compact_bot = (key, res)
+        return res
 
     # ------------------------------------------------------------------
     # View 2: DASHBOARD alternate-screen TUI
@@ -907,8 +1964,15 @@ class TerminalRenderer:
         now: float | None = None,
     ) -> list[str]:
         """Build exact *height* lines of the full dashboard TUI, all ``<= width``."""
+        self._sync_style_caches()
         w = max(1, int(width))
         h = max(1, int(height))
+
+        if now is None and (
+            (snapshot.timer.active and snapshot.timer.mode == "time")
+            or bool(snapshot.message.text)
+        ):
+            now = time.monotonic()
 
         header_line = self._dash_header(snapshot, w, now=now)
         footer_lines = self._dash_footer(snapshot, w, include_hints=(h >= 14), now=now)
@@ -917,59 +1981,96 @@ class TerminalRenderer:
         fixed_h = 1 + len(footer_lines) + len(progress_lines)
         rem = max(0, h - fixed_h)
 
-        middle: list[str] = []
+        middle: list[str]
         if rem > 0:
-            if snapshot.mode in (
+            mode = snapshot.mode
+            if mode in (
                 PlayerMode.PLAYLIST,
                 PlayerMode.SEARCH,
                 PlayerMode.EQ,
                 PlayerMode.HELP,
                 PlayerMode.SPOTIFY,
             ):
-                middle = self._dash_modal_middle(snapshot, w, rem)
+                middle = self._dash_modal_middle(snapshot, w, rem, now=now)
             else:
                 middle = self._dash_main_middle(snapshot, w, rem)
+        else:
+            middle = []
 
         all_lines = [header_line, *middle, *progress_lines, *footer_lines]
-        # Guarantee exact height without overflowing
-        if len(all_lines) < h:
-            all_lines.extend([""] * (h - len(all_lines)))
-        elif len(all_lines) > h:
-            all_lines = all_lines[:h]
-
-        return [_fit_cells(line, w) for line in all_lines]
+        n = len(all_lines)
+        if n < h:
+            all_lines.extend([""] * (h - n))
+        elif n > h:
+            del all_lines[h:]
+        return all_lines
 
     def _dash_header(
         self, snapshot: PlayerSnapshot, width: int, *, now: float | None = None
     ) -> str:
-        t = self.style.theme
-        if self.capability == ColorCapability.NONE:
-            brand = "[♪ mp3play]"
-        else:
-            brand = self.style.paint(" ♪ mp3play ", fg=t.mode_normal_fg, bg=t.primary, bold=True)
+        total = max(0, snapshot.total_tracks)
+        tmr = _format_timer_short(snapshot.timer, now)
+        show_vol = width >= 52
+        vol_s, vol_w = (
+            self._vol_gauge_with_width(snapshot.audio, bar_width=0)
+            if show_vol
+            else ("", 0)
+        )
+        key = (
+            width,
+            snapshot.track_index,
+            total,
+            snapshot.shuffle,
+            snapshot.repeat,
+            snapshot.queue_len,
+            tmr,
+            vol_s,
+        )
+        cached = self._cache_header
+        if cached is not None and cached[0] == key:
+            return cached[1]
 
-        theme_tag = self.style.paint(f" {self.style.theme.name}", fg="muted")
-        left = brand + (theme_tag if width >= 54 else "")
+        if width >= 54:
+            left = self._header_left_full
+            left_w = self._header_left_full_w
+        else:
+            left = self._brand_str
+            left_w = self._brand_w
 
         pills: list[str] = []
-        total = max(0, snapshot.total_tracks)
+        right_w = 0
         idx_s = f"{snapshot.track_index + 1}/{total}" if total > 0 else "0/0"
         pills.append(self.style.paint(idx_s, fg="primary", bold=True))
+        right_w += len(idx_s)
 
         if snapshot.shuffle:
-            pills.append(self.style.paint("⤨", fg="info", bold=True))
-        if snapshot.repeat != RepeatMode.OFF:
-            pills.append(self.style.paint(snapshot.repeat.symbol, fg="accent", bold=True))
+            pills.append(self._badge_shuffle_hdr)
+            right_w += 3  # 2 sep + 1 glyph
+        if snapshot.repeat == RepeatMode.ALL:
+            pills.append(self._badge_rep_all_hdr)
+            right_w += 2 + len(RepeatMode.ALL.symbol)
+        elif snapshot.repeat == RepeatMode.ONE:
+            pills.append(self._badge_rep_one_hdr)
+            right_w += 2 + len(RepeatMode.ONE.symbol)
         if snapshot.queue_len > 0:
-            pills.append(self.style.paint(f"Q:{snapshot.queue_len}", fg="secondary", bold=True))
-        tmr = _format_timer_short(snapshot.timer, now)
+            q_s = f"Q:{snapshot.queue_len}"
+            pills.append(self.style.paint(q_s, fg="secondary", bold=True))
+            right_w += 2 + len(q_s)
         if tmr:
             pills.append(self.style.paint(tmr, fg="warning", bold=True))
-        if width >= 52:
-            pills.append(self._render_volume_gauge(snapshot.audio, bar_width=0))
+            right_w += 2 + len(tmr)
+        if show_vol:
+            pills.append(vol_s)
+            right_w += 2 + vol_w
 
         right = "  ".join(pills)
-        return _join_lr(left, right, width, min_gap=1)
+        if left_w + 1 + right_w <= width:
+            res = left + (" " * (width - left_w - right_w)) + right
+        else:
+            res = _join_lr(left, right, width, min_gap=1)
+
+        self._cache_header = (key, res)
+        return res
 
     def _dash_main_middle(
         self, snapshot: PlayerSnapshot, width: int, avail_h: int
@@ -1018,7 +2119,12 @@ class TerminalRenderer:
         return lines[:avail_h]
 
     def _dash_modal_middle(
-        self, snapshot: PlayerSnapshot, width: int, avail_h: int
+        self,
+        snapshot: PlayerSnapshot,
+        width: int,
+        avail_h: int,
+        *,
+        now: float | None = None,
     ) -> list[str]:
         """Render optional mini Now-Playing strip + active modal Context Panel."""
         lines: list[str] = []
@@ -1029,16 +2135,17 @@ class TerminalRenderer:
         else:
             ctx_h = avail_h
 
-        if snapshot.mode == PlayerMode.PLAYLIST:
+        mode = snapshot.mode
+        if mode == PlayerMode.PLAYLIST:
             lines.extend(self._dash_playlist_panel(snapshot, width, ctx_h, interactive=True))
-        elif snapshot.mode == PlayerMode.SEARCH:
+        elif mode == PlayerMode.SEARCH:
             lines.extend(self._dash_search_panel(snapshot, width, ctx_h))
-        elif snapshot.mode == PlayerMode.EQ:
+        elif mode == PlayerMode.EQ:
             lines.extend(self._dash_eq_panel(snapshot, width, ctx_h))
-        elif snapshot.mode == PlayerMode.HELP:
+        elif mode == PlayerMode.HELP:
             lines.extend(self._dash_help_panel(width, ctx_h))
-        elif snapshot.mode == PlayerMode.SPOTIFY:
-            lines.extend(self._dash_spotify_panel(snapshot, width, ctx_h))
+        elif mode == PlayerMode.SPOTIFY:
+            lines.extend(self._dash_spotify_panel(snapshot, width, ctx_h, now=now))
 
         if len(lines) < avail_h:
             lines.extend([""] * (avail_h - len(lines)))
@@ -1048,16 +2155,33 @@ class TerminalRenderer:
         self, snapshot: PlayerSnapshot, width: int, height: int
     ) -> list[str]:
         track = snapshot.track
-        state = self._render_state_icon(snapshot.status)
+        if track is None:
+            tk: Any = None
+        else:
+            tk = (
+                track.path,
+                track.favorite,
+                track.meta.title,
+                track.meta.artist,
+                track.meta.album_artist,
+            )
+        key = (width, height, snapshot.status, tk)
+        cached = self._cache_hero_strip
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+
+        state = self._state_icons[snapshot.status]
         title = track.display_title if track else "No track loaded"
         artist = track.display_artist if track else ""
-        fav = (" " + self.style.paint("★", fg="favorite")) if (track and track.favorite) else ""
+        fav = (" " + self._sym_fav) if (track and track.favorite) else ""
         row1 = f" {state} {self.style.paint(title, fg='text', bold=True)}{fav}"
         rows = [_fit_cells(row1, width)]
         if height >= 2:
             sub = artist or (track.filename if track else "")
             rows.append(_fit_cells("   " + self.style.paint(sub, fg="secondary"), width))
-        return rows[:height]
+        out = tuple(rows[:height])
+        self._cache_hero_strip = (key, out)
+        return list(out)
 
     def _dash_hero_panel(
         self,
@@ -1070,15 +2194,71 @@ class TerminalRenderer:
         inner_h = max(1, height - 2)
         inner_w = max(1, width - 2)
         track = snapshot.track
-
         use_art = allow_art and snapshot.show_art and width >= 66 and inner_h >= 4
+
+        if track is None:
+            track_key: Any = None
+        else:
+            m = track.meta
+            track_key = (
+                track.path,
+                track.favorite,
+                track.play_count if inner_h >= 7 else 0,
+                m.title,
+                m.artist,
+                m.album_artist,
+                m.album,
+                m.year,
+                m.genre,
+                m.codec,
+                m.bitrate,
+                m.sample_rate,
+                m.channels,
+                m.file_size,
+            )
+
+        if inner_h >= 5 and snapshot.next_track is not None:
+            nt = snapshot.next_track
+            next_key: Any = (nt.path, nt.meta.title, nt.meta.artist, nt.meta.album_artist)
+        else:
+            next_key = None
+
+        if inner_h >= 4:
+            a = snapshot.audio
+            audio_key: Any = (
+                a.speed,
+                a.eq_enabled,
+                a.eq_preset,
+                _is_eq_non_flat(a),
+                a.replay_gain,
+                a.balance,
+            )
+            loop_key: Any = (snapshot.loop.start_ns, snapshot.loop.end_ns)
+        else:
+            audio_key = None
+            loop_key = None
+
+        slot = (width, height, allow_art)
+        key = (use_art, snapshot.status, track_key, next_key, audio_key, loop_key)
+        cover_bytes = snapshot.cover_bytes if use_art else None
+
+        cached = self._cache_hero.get(slot)
+        if cached is not None and cached[0] == key:
+            cached_cover = cached[1]
+            if cover_bytes is cached_cover or (
+                isinstance(cover_bytes, bytes)
+                and isinstance(cached_cover, bytes)
+                and cover_bytes == cached_cover
+            ):
+                return list(cached[2])
+
         art_lines: list[str] = []
         art_w = 0
         if use_art:
             art_h = min(8, inner_h)
             art_w = min(20, max(8, art_h * 2))
             art_lines = self.art.render_cover(
-                snapshot.cover_bytes,
+                cover_bytes,
                 width=art_w,
                 height=art_h,
                 capability=self.capability,
@@ -1090,12 +2270,11 @@ class TerminalRenderer:
         if track is None:
             info_lines.append(self.style.paint("No track loaded", fg="muted", italic=True))
         else:
-            state = self._render_state_icon(snapshot.status)
+            state = self._state_icons[snapshot.status]
             fav = (" " + self.style.paint("★", fg="favorite", bold=True)) if track.favorite else ""
             title_s = self.style.paint(track.display_title, fg="text", bold=True)
             info_lines.append(f"{state} {title_s}{fav}")
 
-            # Artist · Album · Year · Genre
             meta_parts: list[str] = []
             if track.display_artist:
                 meta_parts.append(self.style.paint(track.display_artist, fg="secondary", bold=True))
@@ -1106,11 +2285,10 @@ class TerminalRenderer:
             if track.meta.genre:
                 meta_parts.append(self.style.paint(f"[{track.meta.genre}]", fg="info"))
             if meta_parts:
-                info_lines.append(self.style.paint(" · ", fg="muted").join(meta_parts))
+                info_lines.append(self._sym_dot_sep.join(meta_parts))
             else:
                 info_lines.append(self.style.paint(track.filename, fg="text_dim"))
 
-            # Audio spec pills
             specs: list[str] = []
             codec = (track.meta.codec or track.ext.lstrip(".")).upper()
             if codec:
@@ -1127,9 +2305,8 @@ class TerminalRenderer:
             if track.meta.file_size > 0:
                 specs.append(self.style.paint(format_filesize(track.meta.file_size), fg="muted"))
             if specs and inner_h >= 3:
-                info_lines.append(self.style.paint(" · ", fg="muted").join(specs))
+                info_lines.append(self._sym_dot_sep.join(specs))
 
-            # DSP chips
             if inner_h >= 4:
                 chips: list[str] = []
                 spd = snapshot.audio.speed
@@ -1160,12 +2337,11 @@ class TerminalRenderer:
                     )
                 )
                 if snapshot.loop.has_a or snapshot.loop.has_b:
-                    a_t = format_time(snapshot.loop.start_ns)
-                    b_t = format_time(snapshot.loop.end_ns)
+                    a_t = _format_time_cached(snapshot.loop.start_ns)
+                    b_t = _format_time_cached(snapshot.loop.end_ns)
                     chips.append(self.style.paint(f"A-B:{a_t}-{b_t}", fg="loop_marker", bold=True))
                 info_lines.append("  ".join(chips))
 
-            # Up-Next preview
             if inner_h >= 5:
                 if snapshot.next_track is not None:
                     nxt = self.style.paint("Next: ", fg="muted") + self.style.paint(
@@ -1175,7 +2351,6 @@ class TerminalRenderer:
                     nxt = self.style.paint("Next: —", fg="muted")
                 info_lines.append(nxt)
 
-            # Extra detail line when tall
             if inner_h >= 7:
                 plays = f"Plays: {track.play_count}" if track.play_count > 0 else ""
                 extra = f"{track.filename}" + (f"  ·  {plays}" if plays else "")
@@ -1211,42 +2386,83 @@ class TerminalRenderer:
             if snapshot.status == PlaybackStatus.PLAYING
             else ("warning" if snapshot.status == PlaybackStatus.PAUSED else "muted")
         )
-        return self._box(
+        res = self._box(
             "Now Playing",
             body,
             width,
             title_right=self.style.paint(status_word, fg=status_fg, bold=True),
+            title_right_w=len(status_word),
         )
+        if len(self._cache_hero) >= 4:
+            self._cache_hero.clear()
+        self._cache_hero[slot] = (key, cover_bytes, tuple(res))
+        return res
 
     def _dash_viz_panel(
         self, snapshot: PlayerSnapshot, width: int, height: int
     ) -> list[str]:
         inner_h = max(1, height - 2)
         inner_w = max(4, width - 4)
-        bars = _resample_values(snapshot.spectrum_bars, inner_w)
-        peaks = (
-            _resample_values(snapshot.spectrum_peaks, inner_w)
-            if snapshot.spectrum_peaks
-            else bars
+        vu_w = 10 if width >= 60 else 6
+        vu_filled = int(round(_clamp01(snapshot.vu_level) * vu_w))
+
+        key = (
+            width,
+            height,
+            snapshot.visualizer,
+            snapshot.spectrum_bars,
+            snapshot.spectrum_peaks,
+            vu_filled,
         )
+        cached = self._cache_viz
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+
+        bars = _resample_values(snapshot.spectrum_bars, inner_w)
+        if snapshot.spectrum_peaks:
+            peaks = (
+                bars
+                if snapshot.spectrum_peaks is snapshot.spectrum_bars
+                else _resample_values(snapshot.spectrum_peaks, inner_w)
+            )
+        else:
+            peaks = bars
+        _, render_multi_row = _get_spectrum_renderers()
         rows = render_multi_row(
             bars,
             peaks,
             height=inner_h,
             style=snapshot.visualizer,
-            color_fn=self._viz_color_fn(),
+            color_fn=self._cached_viz_color_fn,
         )
-        if len(rows) < inner_h:
-            rows.extend([""] * (inner_h - len(rows)))
-        body = [f" {_fit_cells(r, inner_w, pad=True, ellipsis='')} " for r in rows[:inner_h]]
-        vu_w = 10 if width >= 60 else 6
-        return self._box(
+
+        can_pre_fit = (
+            width >= 8
+            and snapshot.visualizer != VisualizerStyle.OFF
+            and len(rows) == inner_h
+        )
+        if can_pre_fit:
+            body = [f" {r} " for r in rows]
+        else:
+            if len(rows) < inner_h:
+                rows.extend([""] * (inner_h - len(rows)))
+            body = [
+                f" {_fit_cells(r, inner_w, pad=True, ellipsis='')} "
+                for r in rows[:inner_h]
+            ]
+
+        vu_str = self._get_vu_table(vu_w)[vu_filled]
+        res = self._box(
             f"Spectrum · {snapshot.visualizer.value}",
             body,
             width,
-            title_right=self._render_vu_meter(snapshot.vu_level, width=vu_w),
+            title_right=vu_str,
             title_fg="secondary",
+            pre_fitted=can_pre_fit,
+            title_right_w=3 + vu_w,
         )
+        self._cache_viz = (key, tuple(res))
+        return res
 
     def _dash_progress_panel(
         self, snapshot: PlayerSnapshot, width: int, *, boxed: bool = True
@@ -1257,46 +2473,98 @@ class TerminalRenderer:
         pct = int(round(frac * 100))
         rem_ns = max(0, dur - pos) if dur and dur > 0 else None
 
-        pos_s = self.style.paint(format_time(pos), fg="info", bold=True)
-        dur_s = self.style.paint(format_time(dur), fg="text_dim")
-        rem_s = (
-            self.style.paint(f" (-{format_time(rem_ns)})", fg="muted")
-            if rem_ns is not None and width >= 54
-            else ""
+        pos_txt = _format_time_cached(pos)
+        dur_txt = _format_time_cached(dur)
+        rem_txt = _format_time_cached(rem_ns) if (rem_ns is not None and width >= 54 and boxed) else ""
+
+        vol_bar_w = (8 if width >= 68 else (4 if width >= 52 else 0)) if boxed else 0
+        vol_s, vol_w = self._vol_gauge_with_width(snapshot.audio, bar_width=vol_bar_w)
+
+        loop = snapshot.loop
+        if boxed:
+            inner_w = max(8, width - 4)
+            bar_w = inner_w
+            ab_txt = (
+                f"A-B {_format_time_cached(loop.start_ns)}–{_format_time_cached(loop.end_ns)}"
+                if (loop.has_a or loop.has_b) and width >= 62
+                else ""
+            )
+        else:
+            left_plain_w = 1 + len(pos_txt) + 1 + len(dur_txt)
+            right_plain_w = 4 + 2 + vol_w + 1
+            bar_w = max(6, width - left_plain_w - right_plain_w - 2)
+            ab_txt = ""
+
+        bw_eff = max(4, bar_w)
+        knob_pos = min(bw_eff - 1, int(frac * (bw_eff - 1) + 0.5)) if bw_eff >= 6 else -1
+        filled_count = knob_pos if knob_pos >= 0 else int(frac * bw_eff)
+
+        a_idx: int | None = None
+        b_idx: int | None = None
+        if dur and dur > 0:
+            if loop.start_ns is not None:
+                a_idx = max(0, min(bw_eff - 1, int((loop.start_ns / dur) * (bw_eff - 1) + 0.5)))
+            if loop.end_ns is not None:
+                b_idx = max(0, min(bw_eff - 1, int((loop.end_ns / dur) * (bw_eff - 1) + 0.5)))
+
+        key = (
+            width,
+            boxed,
+            pos_txt,
+            dur_txt,
+            rem_txt,
+            pct,
+            bw_eff,
+            knob_pos,
+            filled_count,
+            a_idx,
+            b_idx,
+            ab_txt,
+            vol_s,
         )
+        cached = self._cache_progress
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+
+        pos_s = self.style.paint(pos_txt, fg="info", bold=True)
+        dur_s = self.style.paint(dur_txt, fg="text_dim")
         pct_s = self.style.paint(f"{pct:3d}%", fg="secondary", bold=True)
+        bar_s = self._render_progress_bar_quantized(
+            bw_eff, True, filled_count, knob_pos, a_idx, b_idx
+        )
 
         if not boxed:
-            vol_s = self._render_volume_gauge(snapshot.audio, bar_width=0)
             left_info = f" {pos_s}/{dur_s}"
             right_info = f"{pct_s}  {vol_s} "
-            bar_w = max(6, width - cell_width(left_info) - cell_width(right_info) - 2)
-            bar_s = self._render_progress_bar(
-                frac, bar_w, loop=snapshot.loop, duration_ns=dur, show_knob=True
+            res = [_fit_cells(f"{left_info} {bar_s} {right_info}", width)]
+        else:
+            rem_s = self.style.paint(f" (-{rem_txt})", fg="muted") if rem_txt else ""
+            ab_s = ("  " + self.style.paint(ab_txt, fg="loop_marker")) if ab_txt else ""
+            left_meta = f"{pos_s} / {dur_s}{rem_s}  {pct_s}{ab_s}"
+            left_meta_w = (
+                len(pos_txt)
+                + 3
+                + len(dur_txt)
+                + (len(rem_txt) + 4 if rem_txt else 0)
+                + 2
+                + 4
+                + (len(ab_txt) + 2 if ab_txt else 0)
             )
-            return [_fit_cells(f"{left_info} {bar_s} {right_info}", width)]
+            if left_meta_w + 1 + vol_w <= inner_w:
+                meta_row = left_meta + (" " * (inner_w - left_meta_w - vol_w)) + vol_s
+            else:
+                meta_row = _join_lr(left_meta, vol_s, inner_w, min_gap=1)
+            can_pre_fit = width >= 12
+            res = self._box(
+                "",
+                [f" {bar_s} ", f" {meta_row} "],
+                width,
+                border_fg="border",
+                pre_fitted=can_pre_fit,
+            )
 
-        inner_w = max(8, width - 4)
-        bar_s = self._render_progress_bar(
-            frac, inner_w, loop=snapshot.loop, duration_ns=dur, show_knob=True
-        )
-        vol_bar_w = 8 if width >= 68 else (4 if width >= 52 else 0)
-        vol_s = self._render_volume_gauge(snapshot.audio, bar_width=vol_bar_w)
-
-        ab_s = ""
-        if (snapshot.loop.has_a or snapshot.loop.has_b) and width >= 62:
-            a_t = format_time(snapshot.loop.start_ns)
-            b_t = format_time(snapshot.loop.end_ns)
-            ab_s = "  " + self.style.paint(f"A-B {a_t}–{b_t}", fg="loop_marker")
-
-        left_meta = f"{pos_s} / {dur_s}{rem_s}  {pct_s}{ab_s}"
-        meta_row = _join_lr(left_meta, vol_s, inner_w, min_gap=1)
-        return self._box(
-            "",
-            [f" {bar_s} ", f" {meta_row} "],
-            width,
-            border_fg="border",
-        )
+        self._cache_progress = (key, tuple(res))
+        return res
 
     def _dash_playlist_panel(
         self,
@@ -1317,68 +2585,149 @@ class TerminalRenderer:
             return self._box("Playlist", body, width, title_fg="accent")
 
         target_idx = snapshot.playlist_cursor if interactive else snapshot.track_index
-        focus_pos: int | None = None
-        for pos_i, (item_idx, _, _) in enumerate(items):
-            if item_idx == target_idx:
-                focus_pos = pos_i
-                break
-        if focus_pos is None:
-            focus_pos = max(0, min(target_idx, total - 1))
+        focus_pos = _find_focus_pos(items, target_idx)
         focus_idx = items[focus_pos][0]
 
-        # Compute clean scroll window keeping focus centered/visible
         if total <= inner_h:
             start = 0
         else:
             start = max(0, min(focus_pos - inner_h // 2, total - inner_h))
 
+        # Strict viewport slicing: NEVER touch off-screen tracks!
         visible = items[start : start + inner_h]
-        t = self.style.theme
-        rows: list[str] = []
-        for idx, track, is_queued in visible:
-            is_cur = idx == snapshot.track_index
-            is_sel = interactive and idx == focus_idx
-            dur_str = format_time(track.meta.duration_ns) if track.meta.duration_ns else ""
+        disp_total = max(snapshot.total_tracks, total)
+        cur_idx = snapshot.track_index
 
+        vis_key = tuple(
+            (
+                idx,
+                is_queued,
+                trk.favorite,
+                trk.path,
+                trk.meta.title,
+                trk.meta.artist,
+                trk.meta.album_artist,
+                trk.meta.duration_ns,
+            )
+            for idx, trk, is_queued in visible
+        )
+        panel_key = (
+            width,
+            height,
+            interactive,
+            cur_idx,
+            focus_idx,
+            disp_total,
+            snapshot.queue_len,
+            vis_key,
+        )
+        cached = self._cache_playlist
+        if cached is not None and cached[0] == panel_key:
+            return list(cached[1])
+
+        plain = self.capability == ColorCapability.NONE
+        row_cache = self._playlist_row_cache
+        can_pre_fit = width >= 12
+        blank_inner = " " * (width - 2) if can_pre_fit else ""
+
+        rows: list[str] = []
+        p_suc_b = self._p_success_bold
+        p_mut = self._p_muted
+        p_pri = self._p_primary
+        p_pri_b = self._p_primary_bold
+        p_txt = self._p_text
+        p_txt_b = self._p_text_bold
+        p_dim = self._p_text_dim
+        p_hl = self._p_highlight
+        reset = ANSI_RESET
+
+        for i_vis, (idx, track, is_queued) in enumerate(visible):
+            is_cur = idx == cur_idx
+            is_sel = interactive and idx == focus_idx
+            vk = vis_key[i_vis]
+            rk = (inner_w, is_cur, is_sel, vk)
+            cached_row = row_cache.get(rk)
+            if cached_row is not None:
+                rows.append(cached_row)
+                continue
+
+            dur_str = _format_time_cached(track.meta.duration_ns) if track.meta.duration_ns else ""
             marker = "▶" if is_cur else ("▸" if is_sel else " ")
             q_badge = "⊕" if is_queued else " "
             fav_badge = "★" if track.favorite else " "
             num_str = f"{idx + 1:3d}."
 
             prefix_plain = f"{marker} {num_str} {q_badge}{fav_badge} "
-            dur_w = len(dur_str) + 1 if dur_str else 0
-            label_w = max(4, inner_w - len(prefix_plain) - dur_w)
+            prefix_w = len(prefix_plain)
+            dur_plain_w = len(dur_str)
+            dur_w = dur_plain_w + 1 if dur_str else 0
+            label_w = max(4, inner_w - prefix_w - dur_w)
             label_fit = truncate_cells(track.display_label, label_w)
+            label_fit_w = _plain_width(label_fit)
 
-            if is_sel and self.capability != ColorCapability.NONE:
-                line_plain = _join_lr(prefix_plain + label_fit, dur_str, inner_w)
-                styled = self.style.paint(
-                    line_plain, fg=t.highlight_fg, bg=t.highlight_bg, bold=True
-                )
-                rows.append(f" {styled} ")
+            max_left = inner_w - dur_plain_w - 1
+            if is_sel and not plain:
+                if dur_plain_w < inner_w and prefix_w + label_fit_w <= max_left:
+                    gap = inner_w - prefix_w - label_fit_w - dur_plain_w
+                    line_plain = prefix_plain + label_fit + (" " * gap) + dur_str
+                else:
+                    line_plain = _join_lr(prefix_plain + label_fit, dur_str, inner_w)
+                styled = f"{p_hl}{line_plain}{reset}" if p_hl else line_plain
+                row_str = f" {styled} "
+            elif plain:
+                if dur_plain_w < inner_w and prefix_w + label_fit_w <= max_left:
+                    gap = inner_w - prefix_w - label_fit_w - dur_plain_w
+                    row_str = f" {prefix_plain}{label_fit}{' ' * gap}{dur_str} "
+                else:
+                    row_str = f" {_join_lr(prefix_plain + label_fit, dur_str, inner_w)} "
             else:
-                m_s = self.style.paint(
-                    marker, fg="success" if is_cur else ("accent" if is_sel else "muted"), bold=is_cur
+                m_s = (
+                    self._sym_play_cur
+                    if is_cur
+                    else (self._sym_sel if is_sel else self._sym_space_muted)
                 )
-                n_s = self.style.paint(num_str, fg="success" if is_cur else "muted", bold=is_cur)
-                q_s = self.style.paint(q_badge, fg="secondary", bold=True) if is_queued else " "
-                f_s = self.style.paint(fav_badge, fg="favorite") if track.favorite else " "
-                l_s = self.style.paint(
-                    label_fit,
-                    fg="primary" if is_cur else "text",
-                    bold=is_cur or is_sel,
-                )
-                d_s = self.style.paint(dur_str, fg="text_dim") if dur_str else ""
+                n_pref = p_suc_b if is_cur else p_mut
+                n_s = f"{n_pref}{num_str}{reset}" if n_pref else num_str
+                q_s = self._sym_queue if is_queued else " "
+                f_s = self._sym_fav if track.favorite else " "
+                if is_cur:
+                    l_pref = p_pri_b
+                elif is_sel:
+                    l_pref = p_txt_b
+                else:
+                    l_pref = p_txt
+                l_s = f"{l_pref}{label_fit}{reset}" if (l_pref and label_fit) else label_fit
+                d_s = f"{p_dim}{dur_str}{reset}" if (p_dim and dur_str) else dur_str
                 left_s = f"{m_s} {n_s} {q_s}{f_s} {l_s}"
-                rows.append(f" {_join_lr(left_s, d_s, inner_w)} ")
+                if dur_plain_w < inner_w and prefix_w + label_fit_w <= max_left:
+                    gap = inner_w - prefix_w - label_fit_w - dur_plain_w
+                    row_str = f" {left_s}{' ' * gap}{d_s} "
+                else:
+                    row_str = f" {_join_lr(left_s, d_s, inner_w)} "
+
+            if len(row_cache) >= 256:
+                row_cache.clear()
+            row_cache[rk] = row_str
+            rows.append(row_str)
 
         while len(rows) < inner_h:
-            rows.append("")
+            rows.append(blank_inner)
 
         title = "Playlist Browser" if interactive else "Up Next & Playlist"
-        disp_total = max(snapshot.total_tracks, total)
-        right = f"{focus_idx + 1}/{disp_total}" + (f" · Q:{snapshot.queue_len}" if snapshot.queue_len else "")
-        return self._box(title, rows, width, title_right=right, title_fg="accent")
+        right = f"{focus_idx + 1}/{disp_total}" + (
+            f" · Q:{snapshot.queue_len}" if snapshot.queue_len else ""
+        )
+        res = self._box(
+            title,
+            rows,
+            width,
+            title_right=right,
+            title_fg="accent",
+            pre_fitted=can_pre_fit,
+            title_right_w=len(right),
+        )
+        self._cache_playlist = (panel_key, tuple(res))
+        return res
 
     def _dash_search_panel(
         self, snapshot: PlayerSnapshot, width: int, height: int
@@ -1386,7 +2735,58 @@ class TerminalRenderer:
         inner_h = max(1, height - 2)
         inner_w = max(8, width - 4)
         matches = snapshot.search_matches
-        by_idx = {idx: (trk, qd) for idx, trk, qd in snapshot.playlist_items}
+        n_matches = len(matches)
+        list_h = max(0, inner_h - 1)
+
+        # Slice ONLY visible matches first; NEVER build an O(N) dict over all playlist_items!
+        vis_entries: list[tuple[int, int, Track | None]] = []
+        sel = 0
+        if list_h > 0 and n_matches > 0:
+            sel = max(0, min(snapshot.playlist_cursor, n_matches - 1))
+            start = (
+                0
+                if n_matches <= list_h
+                else max(0, min(sel - list_h // 2, n_matches - list_h))
+            )
+            items = snapshot.playlist_items
+            n_items = len(items)
+            base_idx = items[0][0] if n_items else 0
+            by_idx: dict[int, Track] | None = None
+            for pos, m_idx in enumerate(matches[start : start + list_h], start=start):
+                trk: Track | None = None
+                if n_items:
+                    if 0 <= m_idx < n_items and items[m_idx][0] == m_idx:
+                        trk = items[m_idx][1]
+                    elif 0 <= (off := m_idx - base_idx) < n_items and items[off][0] == m_idx:
+                        trk = items[off][1]
+                    elif pos < n_items and items[pos][0] == m_idx:
+                        trk = items[pos][1]
+                    else:
+                        if by_idx is None:
+                            by_idx = {idx: t for idx, t, _ in items}
+                        trk = by_idx.get(m_idx)
+                vis_entries.append((pos, m_idx, trk))
+
+        vis_key = tuple(
+            (
+                pos,
+                m_idx,
+                None
+                if trk is None
+                else (
+                    trk.path,
+                    trk.meta.title,
+                    trk.meta.artist,
+                    trk.meta.album_artist,
+                    trk.meta.duration_ns,
+                ),
+            )
+            for pos, m_idx, trk in vis_entries
+        )
+        panel_key = (width, height, snapshot.search_query, n_matches, sel, vis_key)
+        cached = self._cache_search
+        if cached is not None and cached[0] == panel_key:
+            return list(cached[1])
 
         query_bar = self._render_input_widget(
             snapshot.search_query,
@@ -1396,10 +2796,9 @@ class TerminalRenderer:
             force_slash=True,
         )
         rows: list[str] = [f" {query_bar} "]
-        list_h = max(0, inner_h - 1)
 
         if list_h > 0:
-            if not matches:
+            if not n_matches:
                 msg = (
                     "No tracks match your query."
                     if snapshot.search_query
@@ -1407,49 +2806,83 @@ class TerminalRenderer:
                 )
                 rows.append(" " + self.style.paint(msg, fg="muted", italic=True))
             else:
-                sel = max(0, min(snapshot.playlist_cursor, len(matches) - 1))
-                start = (
-                    0
-                    if len(matches) <= list_h
-                    else max(0, min(sel - list_h // 2, len(matches) - list_h))
-                )
-                t = self.style.theme
-                for pos, m_idx in enumerate(matches[start : start + list_h], start=start):
-                    entry = by_idx.get(m_idx)
-                    label = entry[0].display_label if entry else f"Track #{m_idx + 1}"
+                plain = self.capability == ColorCapability.NONE
+                row_cache = self._search_row_cache
+                p_acc = self._p_accent
+                p_mut = self._p_muted
+                p_txt = self._p_text
+                p_txt_b = self._p_text_bold
+                p_dim = self._p_text_dim
+                p_hl = self._p_highlight
+                reset = ANSI_RESET
+
+                for i_vis, (pos, m_idx, trk) in enumerate(vis_entries):
+                    is_sel = pos == sel
+                    rk = (inner_w, is_sel, vis_key[i_vis])
+                    cached_row = row_cache.get(rk)
+                    if cached_row is not None:
+                        rows.append(cached_row)
+                        continue
+
+                    label = trk.display_label if trk is not None else f"Track #{m_idx + 1}"
                     dur_s = (
-                        format_time(entry[0].meta.duration_ns)
-                        if entry and entry[0].meta.duration_ns
+                        _format_time_cached(trk.meta.duration_ns)
+                        if (trk is not None and trk.meta.duration_ns)
                         else ""
                     )
-                    is_sel = pos == sel
                     prefix = f"{'▸' if is_sel else ' '} {m_idx + 1:3d}. "
-                    label_fit = truncate_cells(
-                        label, max(4, inner_w - len(prefix) - len(dur_s) - 1)
-                    )
-                    if is_sel and self.capability != ColorCapability.NONE:
-                        plain_row = _join_lr(prefix + label_fit, dur_s, inner_w)
-                        rows.append(
-                            " "
-                            + self.style.paint(
-                                plain_row, fg=t.highlight_fg, bg=t.highlight_bg, bold=True
-                            )
-                            + " "
-                        )
+                    prefix_w = len(prefix)
+                    dur_w = len(dur_s)
+                    label_fit = truncate_cells(label, max(4, inner_w - prefix_w - dur_w - 1))
+                    label_fit_w = _plain_width(label_fit)
+                    max_left = inner_w - dur_w - 1
+
+                    if is_sel and not plain:
+                        if dur_w < inner_w and prefix_w + label_fit_w <= max_left:
+                            gap = inner_w - prefix_w - label_fit_w - dur_w
+                            plain_row = prefix + label_fit + (" " * gap) + dur_s
+                        else:
+                            plain_row = _join_lr(prefix + label_fit, dur_s, inner_w)
+                        row_str = f" {p_hl}{plain_row}{reset} " if p_hl else f" {plain_row} "
+                    elif plain:
+                        if dur_w < inner_w and prefix_w + label_fit_w <= max_left:
+                            gap = inner_w - prefix_w - label_fit_w - dur_w
+                            row_str = f" {prefix}{label_fit}{' ' * gap}{dur_s} "
+                        else:
+                            row_str = f" {_join_lr(prefix + label_fit, dur_s, inner_w)} "
                     else:
+                        pr_p = p_acc if is_sel else p_mut
+                        lb_p = p_txt_b if is_sel else p_txt
                         left_s = (
-                            self.style.paint(prefix, fg="accent" if is_sel else "muted")
-                            + self.style.paint(label_fit, fg="text", bold=is_sel)
+                            (f"{pr_p}{prefix}{reset}" if pr_p else prefix)
+                            + (f"{lb_p}{label_fit}{reset}" if (lb_p and label_fit) else label_fit)
                         )
-                        rows.append(
-                            f" {_join_lr(left_s, self.style.paint(dur_s, fg='text_dim'), inner_w)} "
-                        )
+                        right_s = f"{p_dim}{dur_s}{reset}" if (p_dim and dur_s) else dur_s
+                        if dur_w < inner_w and prefix_w + label_fit_w <= max_left:
+                            gap = inner_w - prefix_w - label_fit_w - dur_w
+                            row_str = f" {left_s}{' ' * gap}{right_s} "
+                        else:
+                            row_str = f" {_join_lr(left_s, right_s, inner_w)} "
+
+                    if len(row_cache) >= 256:
+                        row_cache.clear()
+                    row_cache[rk] = row_str
+                    rows.append(row_str)
 
         while len(rows) < inner_h:
             rows.append("")
 
-        right = f"{len(matches)} match" + ("" if len(matches) == 1 else "es")
-        return self._box("Live Search", rows[:inner_h], width, title_right=right, title_fg="secondary")
+        right = f"{n_matches} match" + ("" if n_matches == 1 else "es")
+        res = self._box(
+            "Live Search",
+            rows[:inner_h],
+            width,
+            title_right=right,
+            title_fg="secondary",
+            title_right_w=len(right),
+        )
+        self._cache_search = (panel_key, tuple(res))
+        return res
 
     def _dash_eq_panel(
         self, snapshot: PlayerSnapshot, width: int, height: int
@@ -1463,19 +2896,27 @@ class TerminalRenderer:
         ]
         while len(bands) < EQ_BAND_COUNT:
             bands.append(0.0)
+        bands_t = tuple(bands)
         sel = max(0, min(EQ_BAND_COUNT - 1, snapshot.eq_selected_band))
 
+        panel_key = (width, height, audio.eq_enabled, audio.eq_preset, bands_t, sel)
+        cached = self._cache_eq
+        if cached is not None and cached[0] == panel_key:
+            return list(cached[1])
+
+        state_word = "ON" if audio.eq_enabled else "OFF"
         state_tag = (
             self.style.paint("ON", fg="success", bold=True)
             if audio.eq_enabled
             else self.style.paint("OFF", fg="error", bold=True)
         )
         right = f"Preset: {audio.eq_preset} · {state_tag}"
+        right_w = len(f"Preset: {audio.eq_preset} · {state_word}")
 
         if inner_h < 3:
             compact_parts = [
                 self.style.paint(
-                    f"{EQ_BAND_LABELS[i]}:{bands[i]:+.0f}",
+                    f"{EQ_BAND_LABELS[i]}:{bands_t[i]:+.0f}",
                     fg="accent" if i == sel else "text_dim",
                     bold=(i == sel),
                 )
@@ -1484,35 +2925,55 @@ class TerminalRenderer:
             compact_rows = [" " + " ".join(compact_parts)]
             while len(compact_rows) < inner_h:
                 compact_rows.append("")
-            return self._box(
+            res = self._box(
                 "10-Band Graphic Equalizer",
                 compact_rows[:inner_h],
                 width,
                 title_right=right,
                 title_fg="accent",
+                title_right_w=right_w,
             )
+            self._cache_eq = (panel_key, tuple(res))
+            return res
 
-        # Column width per band (10 bands): 3..6 chars depending on terminal width
         col_w = max(3, min(6, (inner_w - 6) // EQ_BAND_COUNT))
         left_axis_w = 5 if inner_w >= 10 * col_w + 6 else 0
         bar_rows = max(1, min(11, inner_h - 3 if inner_h >= 6 else inner_h - 2))
 
-        # Row index representing 0.0 dB (top=0 is +12 dB, bottom=bar_rows-1 is -24 dB)
         span = EQ_MAX_DB - EQ_MIN_DB
         zero_row = int(round((EQ_MAX_DB / span) * (bar_rows - 1)))
+        val_rows = [
+            max(0, min(bar_rows - 1, int(round(((EQ_MAX_DB - val) / span) * (bar_rows - 1)))))
+            for val in bands_t
+        ]
+        plain = self.capability == ColorCapability.NONE
 
         rows: list[str] = []
-        # dB numeric header row
         db_parts = [" " * left_axis_w]
-        for i, val in enumerate(bands):
+        for i, val in enumerate(bands_t):
             txt = f"{val:+.0f}"[:col_w].center(col_w)
             fg = "accent" if i == sel else ("success" if val > 0.05 else ("info" if val < -0.05 else "muted"))
             db_parts.append(self.style.paint(txt, fg=fg, bold=(i == sel)))
         rows.append(" " + "".join(db_parts))
 
-        # Vertical slider rows
+        # Pre-paint repeated EQ slider cells
+        sel_knob = self.style.paint("◆".center(col_w), fg="accent", bold=True)
+        norm_knob = self.style.paint("●".center(col_w), fg="bar_knob", bold=True)
+        sel_bar_cell = self.style.paint("┃".center(col_w), fg="accent", bold=True)
+        zero_dash_cell = self.style.paint("─" * col_w, fg="border")
+        empty_pipe_cell = self.style.paint("│".center(col_w), fg="bar_empty")
+        bar_glyph_centered = "█".center(col_w)
+
         for r in range(bar_rows):
             row_db = EQ_MAX_DB - (r / max(1, bar_rows - 1)) * span
+            lvl = max(0.0, min(1.0, (row_db - EQ_MIN_DB) / span))
+            # Hoist row-level bar cell out of band loop (10x fewer viz_color calls)
+            row_bar_cell = (
+                bar_glyph_centered
+                if plain
+                else self.style.paint(bar_glyph_centered, fg=self.style.viz_color(lvl))
+            )
+
             if left_axis_w:
                 if r == 0:
                     axis = "+12dB"
@@ -1526,39 +2987,25 @@ class TerminalRenderer:
             else:
                 line_parts = []
 
-            for i, val in enumerate(bands):
+            for i, val in enumerate(bands_t):
                 is_sel = i == sel
-                val_row = int(round(((EQ_MAX_DB - val) / span) * (bar_rows - 1)))
-                val_row = max(0, min(bar_rows - 1, val_row))
-
+                val_row = val_rows[i]
                 if r == val_row:
-                    glyph = "◆" if is_sel else "●"
-                    cell = glyph.center(col_w)
-                    color = "accent" if is_sel else "bar_knob"
-                    line_parts.append(self.style.paint(cell, fg=color, bold=True))
+                    line_parts.append(sel_knob if is_sel else norm_knob)
                 elif (val >= 0 and val_row < r <= zero_row) or (val < 0 and zero_row <= r < val_row):
-                    glyph = "┃" if is_sel else "█"
-                    cell = glyph.center(col_w)
-                    lvl = max(0.0, min(1.0, (row_db - EQ_MIN_DB) / span))
-                    color = "accent" if is_sel else (
-                        self.style.viz_color(lvl) if self.capability != ColorCapability.NONE else None
-                    )
-                    line_parts.append(self.style.paint(cell, fg=color, bold=is_sel))
+                    line_parts.append(sel_bar_cell if is_sel else row_bar_cell)
                 elif r == zero_row:
-                    cell = ("─" * col_w)
-                    line_parts.append(self.style.paint(cell, fg="border"))
+                    line_parts.append(zero_dash_cell)
                 else:
-                    cell = "│".center(col_w)
-                    line_parts.append(self.style.paint(cell, fg="bar_empty"))
+                    line_parts.append(empty_pipe_cell)
 
             rows.append(" " + "".join(line_parts))
 
-        # Frequency label row
         freq_parts = [" " * left_axis_w]
         for i, lbl in enumerate(EQ_BAND_LABELS):
             raw_lbl = lbl.replace("Hz", "") if col_w <= 3 else lbl
             short = raw_lbl[:col_w].center(col_w)
-            if i == sel and self.capability != ColorCapability.NONE:
+            if i == sel and not plain:
                 freq_parts.append(
                     self.style.paint(
                         short,
@@ -1568,10 +3015,11 @@ class TerminalRenderer:
                     )
                 )
             else:
-                freq_parts.append(self.style.paint(short, fg="primary" if i == sel else "text_dim", bold=(i == sel)))
+                freq_parts.append(
+                    self.style.paint(short, fg="primary" if i == sel else "text_dim", bold=(i == sel))
+                )
         rows.append(" " + "".join(freq_parts))
 
-        # Active band pointer + instructions when space allows
         if len(rows) < inner_h:
             ptr_parts = [" " * left_axis_w]
             for i in range(EQ_BAND_COUNT):
@@ -1594,75 +3042,52 @@ class TerminalRenderer:
         while len(rows) < inner_h:
             rows.append("")
 
-        return self._box(
+        res = self._box(
             "10-Band Graphic Equalizer",
             rows[:inner_h],
             width,
             title_right=right,
             title_fg="accent",
+            title_right_w=right_w,
         )
+        self._cache_eq = (panel_key, tuple(res))
+        return res
 
     def _dash_help_panel(self, width: int, height: int) -> list[str]:
+        hk = (width, height)
+        cached = self._cache_help.get(hk)
+        if cached is not None:
+            return list(cached)
+
         inner_h = max(1, height - 2)
         inner_w = max(10, width - 4)
+        add_section_gap = inner_h >= 13
 
-        left_sections = [
-            ("SEEKING & PLAYBACK", [
-                ("goto 12:30 / +30 / 50%", "Seek time, offset, or %"),
-                ("next [n] / prev [n]", "Skip forward / backward"),
-                ("t 12 / t +2 / t last", "Jump to track"),
-                ("pause / play / q", "Toggle pause / resume / quit"),
-                ("ab [a|b|clear]", "A-B section loop"),
-            ]),
-            ("AUDIO & DSP", [
-                ("vol 70 / +10 / mute", "Volume & mute control"),
-                ("speed 1.25 / normal", "Playback rate (0.25-4x)"),
-                ("balance L/C/R / +=.2", "Stereo pan"),
-                ("eq [preset|set <b> <dB>]", "10-band graphic EQ"),
-                ("rg [on|off]", "ReplayGain normalization"),
-            ]),
-        ]
-        right_sections = [
-            ("PLAYLIST & UTILITY", [
-                ("queue / qadd / qclear", "Up-next track queue"),
-                ("sort <key> [desc]", "Sort playlist"),
-                ("filter <query|clear>", "Live playlist filter"),
-                ("add [-r] <path> / rm", "Edit playlist live"),
-                ("bm [name|load|del|list]", "Timestamp bookmarks"),
-                ("fav [list|filter]", "Favorites"),
-                ("timer 30m | 3t | off", "Sleep timer"),
-                ("theme / view / viz / art", "Appearance & layout"),
-            ]),
-            ("MENU KEYS (press m)", [
-                ("space,k  n/p  +/-  M", "Pause, track, vol, mute"),
-                (", . < >  [ ] \\  a  f", "Seek, speed, A-B, fav"),
-                ("v  z  t  e  b  /  i  r", "View, viz, theme, panels"),
-                ("S", "Import Spotify link (add/replace)"),
-            ]),
-        ]
-
-        def _fmt_col(sections: list[tuple[str, list[tuple[str, str]]]], col_w: int) -> list[str]:
+        def _fmt_col(
+            sections: Sequence[tuple[str, Sequence[tuple[str, str]]]], col_w: int
+        ) -> list[str]:
             out: list[str] = []
             key_w = min(24, max(12, col_w // 2))
-            for heading, pairs in sections:
+            for sec_i, (heading, pairs) in enumerate(sections):
+                if sec_i > 0 and add_section_gap:
+                    out.append("")
                 out.append(self.style.paint(heading, fg="primary", bold=True))
                 for k, desc in pairs:
                     k_fit = truncate_cells(k, key_w)
-                    pad = " " * max(1, key_w - cell_width(k_fit) + 1)
+                    pad = " " * max(1, key_w - _plain_width(k_fit) + 1)
                     out.append(
                         " "
                         + self.style.paint(k_fit, fg="accent")
                         + pad
                         + self.style.paint(desc, fg="text_dim")
                     )
-                out.append("")
             return out
 
         rows: list[str] = []
         if inner_w >= 76:
             half = (inner_w - 3) // 2
-            l_lines = _fmt_col(left_sections, half)
-            r_lines = _fmt_col(right_sections, half)
+            l_lines = _fmt_col(_HELP_LEFT_SECTIONS, half)
+            r_lines = _fmt_col(_HELP_RIGHT_SECTIONS, half)
             n_rows = max(len(l_lines), len(r_lines))
             sep = self.style.paint(" │ ", fg="border")
             for i in range(min(inner_h, n_rows)):
@@ -1670,95 +3095,420 @@ class TerminalRenderer:
                 rc = _fit_cells(r_lines[i] if i < len(r_lines) else "", half)
                 rows.append(f" {lc}{sep}{rc}")
         else:
-            combined = _fmt_col(left_sections + right_sections, inner_w)
+            combined = _fmt_col(_HELP_LEFT_SECTIONS + _HELP_RIGHT_SECTIONS, inner_w)
             rows = [f" {_fit_cells(line, inner_w)}" for line in combined[:inner_h]]
 
         while len(rows) < inner_h:
             rows.append("")
 
-        return self._box(
+        res = self._box(
             "Help & Keybindings",
             rows[:inner_h],
             width,
             title_right="Esc / q / ? to close",
             title_fg="info",
+            title_right_w=20,
         )
+        if len(self._cache_help) >= 8:
+            self._cache_help.clear()
+        self._cache_help[hk] = tuple(res)
+        return res
+
+    def _render_spotify_preview_rows(
+        self,
+        preview: Sequence[tuple[str, str, str]],
+        cursor: int,
+        list_h: int,
+        inner_w: int,
+    ) -> list[str]:
+        if list_h <= 0 or not preview:
+            return []
+        total = len(preview)
+        sel = max(0, min(cursor, total - 1))
+        start = 0 if total <= list_h else max(0, min(sel - list_h // 2, total - list_h))
+        plain = self.capability == ColorCapability.NONE
+        row_cache = self._spotify_row_cache
+        p_hl = self._p_highlight
+        reset = ANSI_RESET
+
+        out: list[str] = []
+        for pos, (status, label, detail) in enumerate(
+            preview[start : start + list_h], start=start
+        ):
+            is_sel = pos == sel
+            rk = (inner_w, pos, is_sel, status, label, detail)
+            cached_row = row_cache.get(rk)
+            if cached_row is not None:
+                out.append(cached_row)
+                continue
+
+            tag_txt, tag_fg = _SPOTIFY_BADGE_MAP.get(status, ("[?]", "muted"))
+            prefix = f"{'▸' if is_sel else ' '} {pos + 1:3d}. "
+            right_txt = (
+                truncate_cells(detail, max(0, inner_w // 3))
+                if (detail and inner_w >= 44)
+                else ""
+            )
+            right_w = _plain_width(right_txt) if right_txt else 0
+            used_w = len(prefix) + len(tag_txt) + 1 + (right_w + 2 if right_txt else 0)
+            label_w = max(4, inner_w - used_w)
+            label_fit = truncate_cells(label, label_w)
+            label_fit_w = _plain_width(label_fit)
+            left_plain_w = len(prefix) + len(tag_txt) + 1 + label_fit_w
+            max_left = inner_w - right_w - 1
+
+            if is_sel and not plain:
+                plain_left = f"{prefix}{tag_txt} {label_fit}"
+                if right_w < inner_w and left_plain_w <= max_left:
+                    gap = inner_w - left_plain_w - right_w
+                    plain_row = plain_left + (" " * gap) + right_txt
+                else:
+                    plain_row = _join_lr(plain_left, right_txt, inner_w)
+                row_str = f" {p_hl}{plain_row}{reset} " if p_hl else f" {plain_row} "
+            else:
+                left_s = (
+                    self.style.paint(prefix, fg="accent" if is_sel else "muted")
+                    + self.style.paint(tag_txt, fg=tag_fg, bold=(status in ("downloaded", "failed")))
+                    + " "
+                    + self.style.paint(label_fit, fg="text", bold=is_sel)
+                )
+                right_s = self.style.paint(right_txt, fg="muted") if right_txt else ""
+                if right_w < inner_w and left_plain_w <= max_left:
+                    gap = inner_w - left_plain_w - right_w
+                    row_str = f" {left_s}{' ' * gap}{right_s} "
+                else:
+                    row_str = f" {_join_lr(left_s, right_s, inner_w)} "
+
+            if len(row_cache) >= 256:
+                row_cache.clear()
+            row_cache[rk] = row_str
+            out.append(row_str)
+        return out
 
     def _dash_spotify_panel(
-        self, snapshot: PlayerSnapshot, width: int, height: int
+        self,
+        snapshot: PlayerSnapshot,
+        width: int,
+        height: int,
+        *,
+        now: float | None = None,
     ) -> list[str]:
         inner_h = max(1, height - 2)
-        inner_w = max(8, width - 4)
+        inner_w = max(4, width - 4)
         phase = snapshot.spotify_phase or "input"
-        rows: list[str] = []
+        music_dir = snapshot.spotify_music_dir or "~/Music"
+        fmt_label = snapshot.spotify_format or "mp3 320k"
 
+        # Compute exact phase-specific fingerprint (slicing only visible preview/active rows)
         if phase == "input":
+            rem_h_est = max(0, inner_h - (2 if inner_h >= 2 else 1))
+            prev = snapshot.spotify_preview
+            if rem_h_est > 0 and prev:
+                n_prev = len(prev)
+                sel = max(0, min(snapshot.spotify_cursor, n_prev - 1))
+                st = 0 if n_prev <= rem_h_est else max(0, min(sel - rem_h_est // 2, n_prev - rem_h_est))
+                vis_prev: Any = (st, sel, tuple(prev[st : st + rem_h_est]))
+            else:
+                vis_prev = None
+            panel_key: Any = (
+                width,
+                height,
+                phase,
+                music_dir,
+                fmt_label,
+                snapshot.input_buffer,
+                snapshot.cursor_pos,
+                snapshot.spotify_error,
+                vis_prev,
+            )
+        elif phase == "working":
+            prog = snapshot.spotify_progress or (
+                snapshot.message.text if snapshot.message.is_visible(now) else "Resolving Spotify link…"
+            )
+            overall_pct: float | None = None
+            if snapshot.spotify_overall_percent is not None:
+                try:
+                    raw_ov = float(snapshot.spotify_overall_percent)
+                    if math.isfinite(raw_ov):
+                        overall_pct = max(0.0, min(100.0, raw_ov))
+                except (TypeError, ValueError):
+                    overall_pct = None
+            active_items = snapshot.spotify_active_downloads
+            avail_active_max = max(0, inner_h - (2 if overall_pct is not None else 1))
+            vis_active_key = tuple(
+                (item.label, _clamp_percent(item.percent), item.stage)
+                for item in active_items[:avail_active_max]
+            )
+            panel_key = (
+                width,
+                height,
+                phase,
+                music_dir,
+                fmt_label,
+                prog,
+                overall_pct,
+                len(active_items),
+                vis_active_key,
+            )
+        else:
+            summary = snapshot.spotify_summary or (
+                snapshot.message.text if snapshot.message.is_visible(now) else "Spotify import ready"
+            )
+            list_h_est = max(0, inner_h - (2 if inner_h >= 2 else 1))
+            prev = snapshot.spotify_preview
+            n_prev = len(prev)
+            if list_h_est > 0 and prev:
+                sel = max(0, min(snapshot.spotify_cursor, n_prev - 1))
+                st = 0 if n_prev <= list_h_est else max(0, min(sel - list_h_est // 2, n_prev - list_h_est))
+                vis_prev = (st, sel, tuple(prev[st : st + list_h_est]))
+            else:
+                vis_prev = None
+            panel_key = (
+                width,
+                height,
+                phase,
+                music_dir,
+                fmt_label,
+                summary,
+                n_prev,
+                vis_prev,
+            )
+
+        cached = self._cache_spotify
+        if cached is not None and cached[0] == panel_key:
+            return list(cached[1])
+
+        rows: list[str] = []
+        if phase == "input":
+            ghost = (
+                "https://open.spotify.com/track|album|playlist/…"
+                if not snapshot.input_buffer
+                else ""
+            )
             inp = self._render_input_widget(
                 snapshot.input_buffer,
                 snapshot.cursor_pos,
-                "",
+                ghost,
                 inner_w,
+                prompt="♪ ",
+                prompt_fg="success",
             )
             rows.append(" " + inp)
+
             if inner_h >= 2:
-                rows.append(
-                    " "
-                    + self.style.paint(
-                        "Paste a Spotify track or playlist link and press Enter",
-                        fg="muted",
-                    )
-                )
-            if inner_h >= 3:
-                rows.append(
-                    " "
-                    + self.style.paint(
-                        "Existing ~/Music matches are reused; only missing songs are downloaded",
-                        fg="text_dim",
-                    )
-                )
-            if inner_h >= 4:
-                rows.append(" " + self.style.paint("Esc cancel", fg="muted"))
-        else:
-            msg = snapshot.message.text if snapshot.message.is_visible() else ""
-            if phase == "working":
-                title = "Importing from Spotify…"
-                if not msg:
-                    msg = "Resolving link and checking ~/Music…"
-                rows.append(" " + self.style.paint(msg, fg="info", bold=True))
-                if inner_h >= 3:
+                if snapshot.spotify_error:
                     rows.append(
                         " "
                         + self.style.paint(
-                            "Downloads run in the background; Esc cancels the import",
+                            f"✖ {snapshot.spotify_error}", fg="error", bold=True
+                        )
+                    )
+                elif snapshot.input_buffer.strip():
+                    parsed = _get_parse_spotify_url()(snapshot.input_buffer)
+                    if parsed is not None:
+                        kind, item_id = parsed
+                        rows.append(
+                            " "
+                            + self.style.paint(
+                                f"✔ Valid Spotify {kind} ({item_id[:16]}) — press Enter to import",
+                                fg="success",
+                                bold=True,
+                            )
+                        )
+                    else:
+                        rows.append(
+                            " "
+                            + self.style.paint(
+                                "▸ Waiting for a Spotify track, album, or playlist link…",
+                                fg="warning",
+                            )
+                        )
+                else:
+                    rows.append(
+                        " "
+                        + self.style.paint(
+                            "Paste a Spotify track, album, or playlist link and press Enter",
                             fg="muted",
                         )
                     )
+
+            rem_h = inner_h - len(rows)
+            if rem_h > 0 and snapshot.spotify_preview:
+                rows.extend(
+                    self._render_spotify_preview_rows(
+                        snapshot.spotify_preview,
+                        snapshot.spotify_cursor,
+                        rem_h,
+                        inner_w,
+                    )
+                )
             else:
-                title = "Spotify Import Ready"
-                rows.append(" " + self.style.paint(msg or "Choose an action", fg="success", bold=True))
-                if inner_h >= 2:
+                if len(rows) < inner_h:
                     rows.append(
                         " "
-                        + self.style.paint("r replace playlist", fg="accent", bold=True)
-                        + "   "
-                        + self.style.paint("a add to current playlist", fg="accent", bold=True)
-                        + "   "
-                        + self.style.paint("Esc cancel", fg="muted")
+                        + self.style.paint("Library: ", fg="muted")
+                        + self.style.paint(music_dir, fg="info")
+                        + self.style.paint("  ·  Mode: ", fg="muted")
+                        + self.style.paint(fmt_label, fg="secondary")
                     )
-            rows = [_fit_cells(r, inner_w) for r in rows]
+                if len(rows) < inner_h:
+                    mode_note = (
+                        "Download disabled (--no-download): matching existing local files only"
+                        if fmt_label == "local-only"
+                        else "Existing local matches are reused; only missing tracks are downloaded"
+                    )
+                    rows.append(" " + self.style.paint(mode_note, fg="text_dim"))
+                if len(rows) < inner_h:
+                    rows.append(
+                        " "
+                        + self.style.paint(
+                            "Accepts open.spotify.com/track|album|playlist/... and spotify:... URIs",
+                            fg="muted",
+                        )
+                    )
+            title = "Spotify Import"
+            title_right = f"{fmt_label} · {music_dir}"
+        elif phase == "working":
+            rows.append(" " + self.style.paint(f"▸ {prog}", fg="info", bold=True))
+
+            if overall_pct is not None and len(rows) < inner_h:
+                pct_int = int(round(overall_pct))
+                if inner_w >= 28:
+                    pct_txt = f"{pct_int:3d}% est."
+                    bar_w = max(4, inner_w - len("Overall ") - len(pct_txt) - 1)
+                    bar_s = self._render_progress_bar(
+                        overall_pct / 100.0, bar_w, show_knob=False
+                    )
+                    rows.append(
+                        " "
+                        + self.style.paint("Overall ", fg="muted", bold=True)
+                        + bar_s
+                        + " "
+                        + self.style.paint(pct_txt, fg="secondary", bold=True)
+                    )
+                else:
+                    rows.append(
+                        " "
+                        + self.style.paint(
+                            f"Overall {pct_int}% est.", fg="secondary", bold=True
+                        )
+                    )
+
+            if active_items and len(rows) < inner_h:
+                avail_active = inner_h - len(rows)
+                if len(active_items) > avail_active and avail_active >= 2:
+                    visible_active = active_items[: avail_active - 1]
+                    hidden_count = len(active_items) - len(visible_active)
+                else:
+                    visible_active = active_items[:avail_active]
+                    hidden_count = 0
+
+                for item in visible_active:
+                    icon, icon_fg = _ACTIVE_STAGE_META.get(item.stage, ("↓", "info"))
+                    item_pct = _clamp_percent(item.percent)
+                    pct_str = f"{int(round(item_pct)):3d}%"
+                    if inner_w >= 44:
+                        mini_w = 12 if inner_w >= 64 else 8
+                        bar_s = self._render_progress_bar(
+                            item_pct / 100.0, mini_w, show_knob=False
+                        )
+                        right_s = bar_s + " " + self.style.paint(pct_str, fg="secondary", bold=True)
+                        right_w = mini_w + 1 + len(pct_str)
+                        label_w = max(4, inner_w - right_w - 4)
+                    else:
+                        right_s = self.style.paint(pct_str, fg="secondary", bold=True)
+                        right_w = len(pct_str)
+                        label_w = max(2, inner_w - right_w - 4)
+                    label_fit = truncate_cells(item.label, label_w)
+                    label_fit_w = _plain_width(label_fit)
+                    left_s = (
+                        self.style.paint(icon, fg=icon_fg, bold=True)
+                        + " "
+                        + self.style.paint(label_fit, fg="text")
+                    )
+                    left_w = 2 + label_fit_w
+                    if right_w < inner_w and left_w <= inner_w - right_w - 1:
+                        gap = inner_w - left_w - right_w
+                        rows.append(f" {left_s}{' ' * gap}{right_s} ")
+                    else:
+                        rows.append(f" {_join_lr(left_s, right_s, inner_w)} ")
+
+                if hidden_count > 0 and len(rows) < inner_h:
+                    rows.append(
+                        " "
+                        + self.style.paint(
+                            f"… +{hidden_count} more", fg="muted", italic=True
+                        )
+                    )
+
+            if len(rows) < inner_h:
+                rows.append(
+                    " "
+                    + self.style.paint("Library: ", fg="muted")
+                    + self.style.paint(music_dir, fg="info")
+                    + self.style.paint("  ·  Mode: ", fg="muted")
+                    + self.style.paint(fmt_label, fg="secondary")
+                )
+            if not active_items and len(rows) < inner_h:
+                rows.append(
+                    " "
+                    + self.style.paint(
+                        "Matching local library and downloading missing tracks in the background…",
+                        fg="muted",
+                    )
+                )
+            if len(rows) < inner_h:
+                rows.append(
+                    " "
+                    + self.style.paint(
+                        "Playback continues uninterrupted · Press Esc to cancel",
+                        fg="text_dim",
+                    )
+                )
+            title = "Spotify Import · Working"
+            title_right = (
+                f"{int(round(overall_pct))}% · Esc cancel"
+                if overall_pct is not None
+                else "Esc cancel"
+            )
+        else:
+            rows.append(" " + self.style.paint(f"✔ {summary}", fg="success", bold=True))
+            if inner_h >= 2:
+                action_bar = (
+                    self.style.paint("[r]", fg="accent", bold=True)
+                    + self.style.paint(" replace playlist  ", fg="text")
+                    + self.style.paint("[a]", fg="accent", bold=True)
+                    + self.style.paint(" add to current  ", fg="text")
+                    + self.style.paint("[↑/↓]", fg="secondary", bold=True)
+                    + self.style.paint(" browse  ", fg="muted")
+                    + self.style.paint("[Esc]", fg="muted", bold=True)
+                    + self.style.paint(" cancel", fg="muted")
+                )
+                rows.append(" " + action_bar)
+            list_h = inner_h - len(rows)
+            if list_h > 0 and snapshot.spotify_preview:
+                rows.extend(
+                    self._render_spotify_preview_rows(
+                        snapshot.spotify_preview,
+                        snapshot.spotify_cursor,
+                        list_h,
+                        inner_w,
+                    )
+                )
+            title = "Spotify Import · Ready"
+            title_right = f"{n_prev} item(s) · r/a/Esc" if n_prev else "r / a / Esc"
 
         while len(rows) < inner_h:
             rows.append("")
-        title = "Spotify Import" if phase == "input" else (
-            "Importing from Spotify" if phase == "working" else "Spotify Import Ready"
-        )
-        return self._box(
+        res = self._box(
             title,
             rows[:inner_h],
             width,
-            title_right="Esc cancel" if phase in ("input", "working") else "r / a / Esc",
-            title_fg="accent",
+            title_right=title_right,
+            title_fg="success" if phase != "working" else "info",
         )
+        self._cache_spotify = (panel_key, tuple(res))
+        return res
 
     def _dash_footer(
         self,
@@ -1768,11 +3518,44 @@ class TerminalRenderer:
         include_hints: bool,
         now: float | None = None,
     ) -> list[str]:
-        pill = self._render_mode_pill(snapshot.mode)
-        pill_w = cell_width(pill)
+        mode = snapshot.mode
+        msg = snapshot.message
+        toast_key = (msg.text, msg.level) if msg.is_visible(now) else None
+
+        if mode == PlayerMode.NORMAL:
+            mode_key: Any = (
+                (snapshot.input_buffer, snapshot.cursor_pos, snapshot.completion_hint)
+                if snapshot.input_buffer
+                else None
+            )
+        elif mode == PlayerMode.SEARCH:
+            mode_key = len(snapshot.search_matches)
+        elif mode == PlayerMode.SPOTIFY:
+            mode_key = (
+                snapshot.spotify_phase,
+                snapshot.spotify_progress,
+                snapshot.spotify_summary,
+                snapshot.spotify_error,
+            )
+        elif mode == PlayerMode.PLAYLIST:
+            mode_key = (snapshot.total_tracks, len(snapshot.playlist_items), snapshot.playlist_cursor)
+        elif mode == PlayerMode.EQ:
+            sel = max(0, min(EQ_BAND_COUNT - 1, snapshot.eq_selected_band))
+            bands = snapshot.audio.eq_bands
+            gain = bands[sel] if sel < len(bands) else 0.0
+            mode_key = (sel, snapshot.audio.eq_enabled, snapshot.audio.eq_preset, gain)
+        else:
+            mode_key = None
+
+        footer_key = (width, include_hints, mode, toast_key, mode_key)
+        cached = self._cache_footer
+        if cached is not None and cached[0] == footer_key:
+            return list(cached[1])
+
+        pill, pill_w = self._mode_pills[mode]
         avail = max(0, width - pill_w - 2)
 
-        if snapshot.mode == PlayerMode.NORMAL:
+        if mode == PlayerMode.NORMAL:
             if snapshot.input_buffer:
                 body = self._render_input_widget(
                     snapshot.input_buffer,
@@ -1781,53 +3564,50 @@ class TerminalRenderer:
                     avail,
                 )
             else:
-                toast = self._render_status_toast(snapshot.message, now=now)
+                toast = self._render_status_toast(msg, now=now) if toast_key is not None else ""
                 body = toast or self.style.paint(
-                    "Type a command (Tab completes) · /search · m for MENU · ? for HELP",
+                    "Type a command (Tab completes) · /search · spotify · m for MENU · ? for HELP",
                     fg="muted",
                 )
-        elif snapshot.mode == PlayerMode.SEARCH:
-            toast = self._render_status_toast(snapshot.message, now=now)
+        elif mode == PlayerMode.SEARCH:
+            toast = self._render_status_toast(msg, now=now) if toast_key is not None else ""
             body = toast or self.style.paint(
                 f"Live fuzzy search · {len(snapshot.search_matches)} match(es)",
                 fg="secondary",
             )
-        elif snapshot.mode == PlayerMode.SPOTIFY:
-            toast = self._render_status_toast(snapshot.message, now=now)
-            if toast:
-                body = toast
-            elif snapshot.spotify_phase == "input":
-                body = (
-                    self._render_input_widget(
-                        snapshot.input_buffer,
-                        snapshot.cursor_pos,
-                        "",
-                        avail,
-                    )
-                    if snapshot.input_buffer
-                    else self.style.paint(
-                        self._mode_hint_text(PlayerMode.SPOTIFY, compact=True), fg="muted"
-                    )
-                )
+        elif mode == PlayerMode.SPOTIFY:
+            phase = snapshot.spotify_phase or "input"
+            if phase == "working" and snapshot.spotify_progress:
+                body = self.style.paint(f"▸ {snapshot.spotify_progress}", fg="info", bold=True)
+            elif phase == "choice" and snapshot.spotify_summary:
+                body = self.style.paint(f"✔ {snapshot.spotify_summary}", fg="success", bold=True)
+            elif phase == "input" and snapshot.spotify_error:
+                body = self.style.paint(f"✖ {snapshot.spotify_error}", fg="error", bold=True)
             else:
-                body = self.style.paint(
-                    self._mode_hint_text(PlayerMode.SPOTIFY, compact=True), fg="muted"
+                toast = self._render_status_toast(msg, now=now) if toast_key is not None else ""
+                body = toast or self.style.paint(
+                    self._mode_status_summary(snapshot), fg="text_dim"
                 )
         else:
-            toast = self._render_status_toast(snapshot.message, now=now)
+            toast = self._render_status_toast(msg, now=now) if toast_key is not None else ""
             if toast:
                 body = toast
             elif include_hints:
                 body = self.style.paint(self._mode_status_summary(snapshot), fg="text_dim")
             else:
                 body = self.style.paint(
-                    self._mode_hint_text(snapshot.mode, compact=True), fg="muted"
+                    self._mode_hint_text(mode, compact=True), fg="muted"
                 )
 
         lines = [_fit_cells(f"{pill}  {_fit_cells(body, avail)}", width)]
         if include_hints:
-            hints = self._styled_key_hints(snapshot.mode)
+            hints = self._styled_key_hints(
+                mode,
+                spotify_phase=snapshot.spotify_phase,
+                max_width=max(1, width - 1),
+            )
             lines.append(_fit_cells(" " + hints, width))
+        self._cache_footer = (footer_key, tuple(lines))
         return lines
 
     def _mode_status_summary(self, snapshot: PlayerSnapshot) -> str:
@@ -1843,23 +3623,30 @@ class TerminalRenderer:
             bands = snapshot.audio.eq_bands
             gain = bands[sel] if sel < len(bands) else 0.0
             state = "ON" if snapshot.audio.eq_enabled else "OFF"
-            return f"Equalizer ({state}) · Preset: {snapshot.audio.eq_preset} · Band {sel} ({EQ_BAND_LABELS[sel]}): {gain:+.1f} dB"
+            return (
+                f"Equalizer ({state}) · Preset: {snapshot.audio.eq_preset} · "
+                f"Band {sel} ({EQ_BAND_LABELS[sel]}): {gain:+.1f} dB"
+            )
         if mode == PlayerMode.HELP:
             return "Command & keybinding reference"
         if mode == PlayerMode.SPOTIFY:
             phase = snapshot.spotify_phase or "input"
             if phase == "working":
-                return "Importing Spotify link in background…"
+                return snapshot.spotify_progress or "Importing Spotify link in background…"
             if phase == "choice":
-                return "Spotify import ready · r replace · a add · Esc cancel"
-            return "Paste a Spotify link and press Enter"
+                return snapshot.spotify_summary or "Spotify import ready · r replace · a add · Esc cancel"
+            return "Paste a Spotify track, album, or playlist link and press Enter"
         return self._mode_hint_text(mode, compact=True)
 
     def _mode_hint_text(self, mode: PlayerMode, *, compact: bool = False) -> str:
         if mode == PlayerMode.NORMAL:
-            return "m:menu  /:search  Tab:complete  ?:help" if compact else "m menu · / search · ? help"
+            return (
+                "m:menu  /:search  spotify  Tab:complete  ?:help"
+                if compact
+                else "m menu · / search · spotify · ? help"
+            )
         if mode == PlayerMode.MENU:
-            return "space:pause n/p:track +/-:vol ,/.:seek v:view z:viz t:theme b:list e:eq /:search q:quit"
+            return "space:pause n/p:track +/-:vol ,/.:seek v:view z:viz t:theme b:list e:eq /:search S:spotify q:quit"
         if mode == PlayerMode.SEARCH:
             return "type:filter  ↑/↓:select  Enter:play  Esc:cancel"
         if mode == PlayerMode.PLAYLIST:
@@ -1867,94 +3654,92 @@ class TerminalRenderer:
         if mode == PlayerMode.EQ:
             return "←/→:band  ↑/↓:±1dB  p:preset  r:flat  space:toggle  Esc:back"
         if mode == PlayerMode.SPOTIFY:
-            return "paste Spotify link · Enter fetch · r replace · a add · Esc cancel"
+            return "paste Spotify link · Enter import · ↑/↓ browse · r replace · a add · Esc cancel"
         return "Esc / q / ?:close help"
 
-    def _styled_key_hints(self, mode: PlayerMode) -> str:
-        pairs_map: dict[PlayerMode, list[tuple[str, str]]] = {
-            PlayerMode.NORMAL: [
-                ("m", "menu"),
-                ("Tab", "complete"),
-                ("/", "search"),
-                ("Ctrl-S", "live-find"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            PlayerMode.MENU: [
-                ("Space", "pause"),
-                ("n/p", "track"),
-                ("+/-", "vol"),
-                (",/.", "seek"),
-                ("a", "A-B"),
-                ("f", "fav"),
-                ("v", "view"),
-                ("z", "viz"),
-                ("t", "theme"),
-                ("e", "EQ"),
-                ("b", "list"),
-                ("/", "search"),
-                ("Esc", "normal"),
-            ],
-            PlayerMode.SEARCH: [
-                ("↑/↓", "select"),
-                ("Enter", "jump"),
-                ("Ctrl-U", "clear"),
-                ("Esc", "cancel"),
-            ],
-            PlayerMode.PLAYLIST: [
-                ("j/k", "move"),
-                ("Enter", "play"),
-                ("q", "queue"),
-                ("f", "fav"),
-                ("d", "remove"),
-                ("/", "search"),
-                ("Esc", "back"),
-            ],
-            PlayerMode.EQ: [
-                ("←/→", "band"),
-                ("↑/↓", "±1dB"),
-                ("p", "preset"),
-                ("r", "reset"),
-                ("Space", "toggle"),
-                ("Esc", "back"),
-            ],
-            PlayerMode.HELP: [
-                ("Esc/q/?", "close help"),
-            ],
-            PlayerMode.SPOTIFY: [
-                ("Enter", "fetch link"),
-                ("r", "replace playlist"),
-                ("a", "add to playlist"),
-                ("Esc", "cancel"),
-            ],
-        }
-        parts: list[str] = []
-        for k, desc in pairs_map.get(mode, []):
-            parts.append(
-                self.style.paint(k, fg="accent", bold=True)
-                + self.style.paint(f":{desc}", fg="muted")
+    def _styled_key_hints(
+        self,
+        mode: PlayerMode,
+        *,
+        spotify_phase: str = "input",
+        max_width: int | None = None,
+    ) -> str:
+        phase_key = spotify_phase if mode == PlayerMode.SPOTIFY else ""
+        ck = (mode, phase_key, max_width)
+        cached = self._key_hints_cache.get(ck)
+        if cached is not None:
+            return cached
+
+        if mode == PlayerMode.SPOTIFY:
+            if spotify_phase == "working":
+                pairs: Sequence[tuple[str, str]] = (("Esc", "cancel import"),)
+            elif spotify_phase == "choice":
+                pairs = (
+                    ("r", "replace"),
+                    ("a", "add"),
+                    ("↑/↓", "browse"),
+                    ("Esc", "cancel"),
+                )
+            else:
+                pairs = (
+                    ("Ctrl-V", "paste"),
+                    ("Enter", "import"),
+                    ("Ctrl-U", "clear"),
+                    ("Esc", "cancel"),
+                )
+        else:
+            pairs = _KEY_HINT_PAIRS.get(mode, ())
+
+        parts = [
+            self.style.paint(k, fg="accent", bold=True)
+            + self.style.paint(f":{desc}", fg="muted")
+            for k, desc in pairs
+        ]
+        wide = "  ".join(parts)
+        if max_width is not None:
+            wide_w = sum(_plain_width(k) + 1 + _plain_width(desc) for k, desc in pairs) + max(
+                0, (len(parts) - 1) * 2
             )
-        return "  ".join(parts)
+            res = " ".join(parts) if wide_w > max_width else wide
+        else:
+            res = wide
+
+        if len(self._key_hints_cache) >= 64:
+            self._key_hints_cache.clear()
+        self._key_hints_cache[ck] = res
+        return res
 
     # ------------------------------------------------------------------
-    # Rich / Plain-text Static Block Formatters
+    # Rich / Fast ANSI Static Block Formatters
     # ------------------------------------------------------------------
 
     def _make_rich_console(
         self, width: int | None = None, *, use_color: bool | None = None
     ) -> tuple[Console, io.StringIO]:
+        """Lazily construct (or reuse) a Rich ``Console`` bound to a ``StringIO``."""
+        self._sync_style_caches()
+        from rich.console import Console
+
         colored = (
             (self.capability != ColorCapability.NONE)
             if use_color is None
             else bool(use_color)
         )
-        w = width if width is not None else self.get_size()[0]
+        w = max(24, int(width if width is not None else self.get_size()[0]))
+        ck = (w, colored)
+        cached = self._rich_console_cache.get(ck)
+        if cached is not None:
+            console, buf = cached
+            buf.seek(0)
+            buf.truncate(0)
+            return console, buf
+
         buf = io.StringIO()
         if colored:
             color_sys = self.style.rich_color_system() or "standard"
             console = Console(
                 file=buf,
-                width=max(24, int(w)),
+                width=w,
                 force_terminal=True,
                 color_system=color_sys,
                 theme=self.style.to_rich_theme(),
@@ -1964,13 +3749,16 @@ class TerminalRenderer:
         else:
             console = Console(
                 file=buf,
-                width=max(24, int(w)),
+                width=w,
                 force_terminal=False,
                 color_system=None,
                 no_color=True,
                 highlight=False,
                 legacy_windows=False,
             )
+        if len(self._rich_console_cache) >= 8:
+            self._rich_console_cache.clear()
+        self._rich_console_cache[ck] = (console, buf)
         return console, buf
 
     @staticmethod
@@ -1987,23 +3775,24 @@ class TerminalRenderer:
         use_color: bool | None = None,
     ) -> str:
         """Render playlist listing cleanly in both colored TTY and plain/NO_COLOR modes."""
+        self._sync_style_caches()
         colored = (
             (self.capability != ColorCapability.NONE)
             if use_color is None
             else bool(use_color)
         )
-        queued_set = set(queued_indices)
+        queued_set = set(queued_indices) if queued_indices else ()
 
         normalized: list[tuple[int, Track, bool]] = []
         for fallback_i, item in enumerate(tracks_with_idx):
             if isinstance(item, Track):
                 normalized.append((fallback_i, item, fallback_i in queued_set))
             elif len(item) == 2:
-                idx, trk = item
-                normalized.append((int(idx), trk, int(idx) in queued_set))
+                idx_i = int(item[0])
+                normalized.append((idx_i, item[1], idx_i in queued_set))
             else:
-                idx, trk, qd = item[0], item[1], bool(item[2])
-                normalized.append((int(idx), trk, qd or int(idx) in queued_set))
+                idx_i = int(item[0])
+                normalized.append((idx_i, item[1], bool(item[2]) or idx_i in queued_set))
 
         if not normalized:
             return "(empty playlist)"
@@ -2015,45 +3804,93 @@ class TerminalRenderer:
                 mark = "=" if is_cur else " "
                 badges = ("*" if track.favorite else "") + ("+" if is_q else "")
                 badge_str = f"[{badges}] " if badges else ""
-                dur_str = f"  [{format_time(track.meta.duration_ns)}]" if track.meta.duration_ns else ""
+                dur_str = (
+                    f"  [{_format_time_cached(track.meta.duration_ns)}]"
+                    if track.meta.duration_ns
+                    else ""
+                )
                 lines.append(f"{mark} {idx + 1:3d}. {badge_str}{track.display_label}{dur_str}")
             return "\n".join(lines)
 
-        console, buf = self._make_rich_console(use_color=True)
-        table = Table(
-            box=box.SIMPLE_HEAD,
-            show_header=True,
-            header_style="title",
-            border_style="border",
-            pad_edge=False,
-        )
-        table.add_column("", width=2, no_wrap=True)
-        table.add_column("#", justify="right", style="muted", width=4, no_wrap=True)
-        table.add_column("Track", ratio=3, overflow="ellipsis")
-        table.add_column("Flags", width=5, justify="center", no_wrap=True)
-        table.add_column("Time", justify="right", style="dim", width=7, no_wrap=True)
+        # Direct ANSI table (matches SIMPLE_HEAD layout without Rich Table O(N) overhead)
+        width = max(36, self.get_size()[0])
+        num_w = max(4, len(str(max(idx for idx, _, _ in normalized) + 1)))
+        # Columns: " " + mark(2) + "  " + #(num_w) + "  " + Track(track_w) + "  " + Flags(5) + "  " + Time(7)
+        fixed_w = 1 + 2 + 2 + num_w + 2 + 2 + 5 + 2 + 7
+        track_w = max(12, width - fixed_w)
+        total_w = min(width, fixed_w + track_w)
 
+        p_title = self._p_primary_bold
+        p_border = self._p_border
+        p_suc_b = self._p_success_bold
+        p_mut = self._p_muted
+        p_pri_b = self._p_primary_bold
+        p_txt = self._p_text
+        p_sec_b = self._p_secondary_bold
+        p_fav = self._p_fav
+        p_dim = self._p_text_dim
+        reset = ANSI_RESET
+
+        hdr_plain = (
+            f"   {'#':>{num_w}}  {'Track':<{track_w}}  {'Flags':^5}  {'Time':>7}"
+        )
+        header = f"{p_title}{hdr_plain}{reset}" if p_title else hdr_plain
+        rule_plain = "─" * total_w
+        rule = f"{p_border}{rule_plain}{reset}" if p_border else rule_plain
+
+        mark_cur = f"{p_suc_b}▶ {reset}" if p_suc_b else "▶ "
+        mark_norm = "  "
+        flag_q = f"  {p_sec_b}⊕{reset}  " if p_sec_b else "  ⊕  "
+        flag_f = f"  {p_fav}★{reset}  " if p_fav else "  ★  "
+        flag_qf = (
+            f" {p_sec_b}⊕{reset} {p_fav}★{reset} "
+            if (p_sec_b or p_fav)
+            else " ⊕ ★ "
+        )
+        flag_none = "     "
+
+        out_lines: list[str] = [header, rule]
         for idx, track, is_q in normalized:
             is_cur = idx == current_pos
-            mark = Text("▶", style="bold success") if is_cur else Text(" ")
-            num = Text(f"{idx + 1}", style="bold success" if is_cur else "muted")
-            title_style = "bold primary" if is_cur else "text"
-            label = Text(track.display_label, style=title_style)
-            flags = Text()
-            if is_q:
-                flags.append("⊕", style="bold secondary")
-            if track.favorite:
-                if is_q:
-                    flags.append(" ")
-                flags.append("★", style="favorite")
-            dur = format_time(track.meta.duration_ns) if track.meta.duration_ns else "--:--"
-            table.add_row(mark, num, label, flags, dur)
+            mark = mark_cur if is_cur else mark_norm
+            num_txt = f"{idx + 1:>{num_w}}"
+            n_pref = p_suc_b if is_cur else p_mut
+            num = f"{n_pref}{num_txt}{reset}" if n_pref else num_txt
 
-        console.print(table)
-        return buf.getvalue().rstrip("\n")
+            lbl = track.display_label
+            if lbl.isascii() and lbl.isprintable():
+                if len(lbl) > track_w:
+                    lbl_fit = lbl[: max(0, track_w - 1)] + "…"
+                    lbl_pad = ""
+                else:
+                    lbl_fit = lbl
+                    lbl_pad = " " * (track_w - len(lbl))
+            else:
+                lbl_fit = truncate_cells(lbl, track_w)
+                lbl_w = cell_width(lbl_fit)
+                lbl_pad = " " * max(0, track_w - lbl_w)
+            t_pref = p_pri_b if is_cur else p_txt
+            label_s = (f"{t_pref}{lbl_fit}{reset}" if t_pref else lbl_fit) + lbl_pad
+
+            if is_q and track.favorite:
+                flags = flag_qf
+            elif is_q:
+                flags = flag_q
+            elif track.favorite:
+                flags = flag_f
+            else:
+                flags = flag_none
+
+            dur_raw = _format_time_cached(track.meta.duration_ns) if track.meta.duration_ns else "--:--"
+            dur_txt = f"{dur_raw:>7}"
+            dur_s = f"{p_dim}{dur_txt}{reset}" if p_dim else dur_txt
+            out_lines.append(f" {mark} {num}  {label_s}  {flags}  {dur_s}")
+
+        return "\n".join(out_lines)
 
     def render_status_block(self, snapshot: PlayerSnapshot) -> str:
         """Render detailed player status summary."""
+        self._sync_style_caches()
         dur = snapshot.duration_ns
         pos = max(0, snapshot.position_ns)
         pct = int(round(100.0 * pos / dur)) if dur and dur > 0 else 0
@@ -2065,7 +3902,7 @@ class TerminalRenderer:
         vol_pct = int(round(snapshot.audio.volume * 100))
         vol_str = f"{vol_pct}% (muted)" if snapshot.audio.muted else f"{vol_pct}%"
         ab_str = (
-            f"{format_time(snapshot.loop.start_ns)} -> {format_time(snapshot.loop.end_ns)}"
+            f"{_format_time_cached(snapshot.loop.start_ns)} -> {_format_time_cached(snapshot.loop.end_ns)}"
             if (snapshot.loop.has_a or snapshot.loop.has_b)
             else "off"
         )
@@ -2073,7 +3910,7 @@ class TerminalRenderer:
 
         rows: list[tuple[str, str]] = [
             ("track", track_str),
-            ("time", f"{format_time(pos)} / {format_time(dur)}  ({pct}%)"),
+            ("time", f"{_format_time_cached(pos)} / {_format_time_cached(dur)}  ({pct}%)"),
             ("state", snapshot.status.value),
             ("mode", f"{snapshot.mode.value} ({snapshot.view_mode.value})"),
             ("volume", vol_str),
@@ -2092,27 +3929,24 @@ class TerminalRenderer:
         if self.capability == ColorCapability.NONE:
             return "\n".join(f"{k:>10} : {v}" for k, v in rows)
 
-        console, buf = self._make_rich_console()
-        table = Table(box=None, show_header=False, pad_edge=False)
-        table.add_column("Key", justify="right", style="muted", width=11, no_wrap=True)
-        table.add_column("Value", style="text")
-        for k, v in rows:
-            table.add_row(Text(k), Text(v))
-        console.print(
-            Panel(
-                table,
-                title=Text("Player Status", style="title"),
-                border_style="border",
-                box=box.ROUNDED,
-                expand=False,
-            )
-        )
-        return buf.getvalue().rstrip("\n")
+        max_w = max(36, self.get_size()[0])
+        val_max = max(_plain_width(v) for _, v in rows)
+        box_w = min(max_w, max(24, 11 + 2 + val_max + 4))
+        val_w = max(8, box_w - 17)
+        p_mut = self._p_muted
+        p_txt = self._p_text
+        reset = ANSI_RESET
+        body = [
+            f" {p_mut}{k:>11}{reset}  {p_txt}{truncate_cells(v, val_w)}{reset}"
+            for k, v in rows
+        ]
+        return "\n".join(self._box("Player Status", body, box_w, title_fg="primary"))
 
     def render_track_info_block(
         self, track: Track, cover_bytes: bytes | None = None
     ) -> str:
         """Render complete technical metadata and optional album cover art for *track*."""
+        self._sync_style_caches()
         m = track.meta
         rows: list[tuple[str, str]] = [
             ("Title", track.display_title),
@@ -2129,7 +3963,7 @@ class TerminalRenderer:
                 if m.track_number
                 else "—",
             ),
-            ("Duration", format_time(m.duration_ns)),
+            ("Duration", _format_time_cached(m.duration_ns)),
             ("Codec", (m.codec or track.ext.lstrip(".")).upper() or "—"),
             ("Bitrate", format_bitrate(m.bitrate) or "—"),
             ("Sample Rate", format_sample_rate(m.sample_rate) or "—"),
@@ -2154,60 +3988,57 @@ class TerminalRenderer:
             out.extend(f"{k:>12} : {v}" for k, v in rows)
             return "\n".join(out)
 
-        console, buf = self._make_rich_console()
-        meta_table = Table(box=None, show_header=False, pad_edge=False)
-        meta_table.add_column("Field", justify="right", style="muted", width=12, no_wrap=True)
-        meta_table.add_column("Value", style="text")
+        max_w = max(44, self.get_size()[0])
+        art_w = 16 if art_lines else 0
+        art_pad = (art_w + 2) if art_lines else 0
+        val_max = max(_plain_width(v) for _, v in rows)
+        title_str = f"Track Info · {track.filename}"
+        box_w = min(max_w, max(_plain_width(title_str) + 6, art_pad + 12 + 2 + val_max + 4))
+        val_w = max(10, box_w - art_pad - 18)
+
+        p_mut = self._p_muted
+        p_txt = self._p_text
+        p_pri_b = self._p_primary_bold
+        p_fav = self._p_fav
+        reset = ANSI_RESET
+
+        meta_lines: list[str] = []
         for k, v in rows:
-            val_style = "bold primary" if k == "Title" else ("favorite" if k == "Favorite" and track.favorite else "text")
-            meta_table.add_row(k, Text(v, style=val_style))
+            v_fit = truncate_cells(v, val_w)
+            if k == "Title":
+                vp = p_pri_b
+            elif k == "Favorite" and track.favorite:
+                vp = p_fav
+            else:
+                vp = p_txt
+            meta_lines.append(f"{p_mut}{k:>12}{reset}  {vp}{v_fit}{reset}")
 
-        content: Any = meta_table
+        body: list[str] = []
         if art_lines:
-            grid = Table.grid(padding=(0, 2))
-            grid.add_column(no_wrap=True)
-            grid.add_column()
-            art_renderable = Text.from_ansi("\n".join(art_lines))
-            grid.add_row(art_renderable, meta_table)
-            content = grid
+            blank_art = " " * art_w
+            n_total = max(len(art_lines), len(meta_lines))
+            for i in range(n_total):
+                a_s = art_lines[i] if i < len(art_lines) else blank_art
+                m_s = meta_lines[i] if i < len(meta_lines) else ""
+                body.append(f" {a_s}  {m_s}")
+        else:
+            body = [f" {ln}" for ln in meta_lines]
 
-        console.print(
-            Panel(
-                content,
-                title=Text(f"Track Info · {track.filename}", style="title"),
-                border_style="border",
-                box=box.ROUNDED,
-                expand=False,
-            )
-        )
-        return buf.getvalue().rstrip("\n")
+        return "\n".join(self._box(title_str, body, box_w, title_fg="primary"))
 
     def render_help_block(self, commands: Sequence[Any]) -> str:
         """Render categorized command and keybinding reference."""
+        self._sync_style_caches()
         grouped: dict[str, list[Any]] = {}
         for cmd in commands:
             cat = getattr(cmd, "category", "General")
             grouped.setdefault(cat, []).append(cmd)
 
-        menu_keys = [
-            ("space / k", "Pause / resume"),
-            ("n / →, p / ←", "Next / previous track"),
-            ("+ / -, ↑ / ↓", "Volume ±5%"),
-            ("M", "Toggle mute"),
-            (", / . , < / >", "Seek ±5s / ±30s"),
-            ("[ / ] / \\", "Speed ±0.1x / reset 1.0x"),
-            ("s / l / a / r", "Shuffle / repeat / A-B loop / ReplayGain"),
-            ("f / i", "Toggle favorite / track info"),
-            ("v / z / t", "Toggle view / cycle visualizer / cycle theme"),
-            ("e / b / / / ?", "Open EQ / Playlist / Live Search / Help"),
-            ("m / Esc, q", "Return to NORMAL, Quit"),
-        ]
-
         if self.capability == ColorCapability.NONE:
             out: list[str] = ["mp3play — Command & Keybinding Reference", ""]
             out.append("NORMAL MODE")
             out.append("  Type commands, Enter executes, Tab completes, Esc clears, /text searches.")
-            out.append("  Bare seek shortcuts: +30, -15, 50%, 12:30, 1h2m3s, 90")
+            out.append("  Bare shortcuts: seek (+30, -15, 50%, 12:30, 90) or paste a Spotify URL/URI.")
             out.append("")
             for cat, specs in grouped.items():
                 out.append(cat.upper())
@@ -2216,46 +4047,52 @@ class TerminalRenderer:
                     out.append(f"  {spec.usage:<32} {spec.summary}{aliases}")
                 out.append("")
             out.append("MENU MODE (press m in NORMAL)")
-            for k, desc in menu_keys:
+            for k, desc in _HELP_MENU_KEYS:
                 out.append(f"  {k:<22} {desc}")
             return "\n".join(out)
 
-        console, buf = self._make_rich_console()
+        width = max(48, self.get_size()[0])
+        p_pri_b = self._p_primary_bold
+        p_sec = self.style.paint("\x00", fg="secondary").split("\x00", 1)[0]
+        p_acc_b = self._p_accent_bold
+        p_mut = self._p_muted
+        p_txt = self._p_text
+        p_bor = self._p_border
+        reset = ANSI_RESET
+
+        rule = f"{p_bor}{'─' * min(width, 96)}{reset}"
+        out_lines: list[str] = []
         for cat, specs in grouped.items():
-            table = Table(
-                title=Text(cat, style="title"),
-                title_justify="left",
-                box=box.SIMPLE,
-                show_header=True,
-                header_style="subtitle",
-                border_style="border",
-                pad_edge=False,
+            if out_lines:
+                out_lines.append("")
+            out_lines.append(f"{p_pri_b}{cat}{reset}")
+            usage_w = max(24, max((_plain_width(s.usage) for s in specs), default=24))
+            alias_w = 16
+            out_lines.append(
+                f"{p_sec}{'Usage':<{usage_w}}  {'Aliases':<{alias_w}}  Description{reset}"
             )
-            table.add_column("Usage", style="key", min_width=24)
-            table.add_column("Aliases", style="muted", width=16)
-            table.add_column("Description", style="text")
+            out_lines.append(rule)
             for spec in specs:
                 al = ", ".join(getattr(spec, "aliases", ()))
-                table.add_row(Text(spec.usage), Text(al), Text(spec.summary))
-            console.print(table)
+                al_fit = truncate_cells(al, alias_w)
+                al_pad = " " * max(0, alias_w - _plain_width(al_fit))
+                u_pad = " " * max(0, usage_w - _plain_width(spec.usage))
+                out_lines.append(
+                    f"{p_acc_b}{spec.usage}{reset}{u_pad}  {p_mut}{al_fit}{reset}{al_pad}  {p_txt}{spec.summary}{reset}"
+                )
 
-        menu_table = Table(
-            title=Text("MENU Mode Keys (press m in NORMAL)", style="title"),
-            title_justify="left",
-            box=box.SIMPLE,
-            show_header=False,
-            border_style="border",
-            pad_edge=False,
-        )
-        menu_table.add_column("Keys", style="key", width=22)
-        menu_table.add_column("Action", style="text")
-        for k, desc in menu_keys:
-            menu_table.add_row(Text(k), Text(desc))
-        console.print(menu_table)
-        return buf.getvalue().rstrip("\n")
+        out_lines.append("")
+        out_lines.append(f"{p_pri_b}MENU Mode Keys (press m in NORMAL){reset}")
+        out_lines.append(rule)
+        for k, desc in _HELP_MENU_KEYS:
+            k_pad = " " * max(0, 22 - _plain_width(k))
+            out_lines.append(f"{p_acc_b}{k}{reset}{k_pad}  {p_txt}{desc}{reset}")
+
+        return "\n".join(out_lines)
 
     def render_eq_block(self, audio: AudioSettings) -> str:
         """Render 10-band equalizer settings as a clean bar chart."""
+        self._sync_style_caches()
         bands = [
             0.0 if (not math.isfinite(b) or abs(b) < 0.05) else float(b)
             for b in audio.eq_bands[:EQ_BAND_COUNT]
@@ -2284,31 +4121,25 @@ class TerminalRenderer:
                 lines.append(f"  {i}. {lbl:>5}  [{_make_bar(val)}]  {val:+5.1f} dB")
             return "\n".join(lines)
 
-        console, buf = self._make_rich_console()
-        table = Table(box=None, show_header=False, pad_edge=False)
-        table.add_column("Band", style="muted", width=9, no_wrap=True)
-        table.add_column("Meter", no_wrap=True)
-        table.add_column("Gain", justify="right", width=9, no_wrap=True)
+        title = f"10-Band EQ · {audio.eq_preset} ({status})"
+        box_w = max(50, _plain_width(title) + 6)
+        p_mut = self._p_muted
+        p_suc = self.style.paint("\x00", fg="success").split("\x00", 1)[0]
+        p_inf = self._p_info
+        reset = ANSI_RESET
+
+        body: list[str] = []
         for i, (lbl, val) in enumerate(zip(EQ_BAND_LABELS, bands)):
-            color = "success" if val > 0.05 else ("info" if val < -0.05 else "muted")
-            table.add_row(
-                f"{i}. {lbl:>5}",
-                Text(_make_bar(val), style=color),
-                Text(f"{val:+5.1f} dB", style=color),
+            cp = p_suc if val > 0.05 else (p_inf if val < -0.05 else p_mut)
+            bar = _make_bar(val)
+            body.append(
+                f" {p_mut}{i}. {lbl:>5}{reset}  {cp}{bar}{reset}  {cp}{val:+5.1f} dB{reset}"
             )
-        console.print(
-            Panel(
-                table,
-                title=Text(f"10-Band EQ · {audio.eq_preset} ({status})", style="title"),
-                border_style="border",
-                box=box.ROUNDED,
-                expand=False,
-            )
-        )
-        return buf.getvalue().rstrip("\n")
+        return "\n".join(self._box(title, body, box_w, title_fg="primary"))
 
     def render_bookmarks_block(self, bookmarks: Sequence[Bookmark]) -> str:
         """Render saved timestamp bookmarks."""
+        self._sync_style_caches()
         if not bookmarks:
             return "No bookmarks saved."
 
@@ -2318,39 +4149,39 @@ class TerminalRenderer:
                 fname = bm.track_path.rsplit("/", 1)[-1]
                 note = f" — {bm.note}" if bm.note else ""
                 lines.append(
-                    f"  {bm.name:<16} {format_time(bm.position_ns):>8}  {fname}{note}"
+                    f"  {bm.name:<16} {_format_time_cached(bm.position_ns):>8}  {fname}{note}"
                 )
             return "\n".join(lines)
 
-        console, buf = self._make_rich_console()
-        table = Table(
-            box=box.SIMPLE_HEAD,
-            show_header=True,
-            header_style="title",
-            border_style="border",
-            pad_edge=False,
-        )
-        table.add_column("Name", style="key", min_width=12)
-        table.add_column("Time", style="info", justify="right", width=9, no_wrap=True)
-        table.add_column("Track", style="text", ratio=2, overflow="ellipsis")
-        table.add_column("Note", style="dim", ratio=1, overflow="ellipsis")
+        max_w = max(48, self.get_size()[0])
+        name_w = max(12, min(24, max(_plain_width(bm.name) for bm in bookmarks)))
+        time_w = 9
+        fnames = [bm.track_path.rsplit("/", 1)[-1] for bm in bookmarks]
+        track_w = max(12, min(36, max(_plain_width(f) for f in fnames)))
+        note_w = max(8, min(32, max((_plain_width(bm.note) for bm in bookmarks), default=8)))
+        inner_need = 2 + name_w + 2 + time_w + 2 + track_w + 2 + note_w + 2
+        box_w = min(max_w, max(48, inner_need + 2))
 
-        for bm in bookmarks:
-            fname = bm.track_path.rsplit("/", 1)[-1]
-            table.add_row(
-                Text(bm.name),
-                Text(format_time(bm.position_ns)),
-                Text(fname),
-                Text(bm.note),
-            )
+        p_pri_b = self._p_primary_bold
+        p_acc_b = self._p_accent_bold
+        p_inf = self._p_info
+        p_txt = self._p_text
+        p_dim = self._p_text_dim
+        p_bor = self._p_border
+        reset = ANSI_RESET
 
-        console.print(
-            Panel(
-                table,
-                title=Text("Bookmarks", style="title"),
-                border_style="border",
-                box=box.ROUNDED,
-                expand=False,
+        hdr = f" {p_pri_b}{'Name':<{name_w}}  {'Time':>{time_w}}  {'Track':<{track_w}}  Note{reset}"
+        rule = f" {p_bor}{'─' * max(1, box_w - 4)}{reset}"
+        body: list[str] = [hdr, rule]
+        for bm, fname in zip(bookmarks, fnames):
+            n_fit = truncate_cells(bm.name, name_w)
+            n_pad = " " * max(0, name_w - _plain_width(n_fit))
+            t_str = f"{_format_time_cached(bm.position_ns):>{time_w}}"
+            f_fit = truncate_cells(fname, track_w)
+            f_pad = " " * max(0, track_w - _plain_width(f_fit))
+            note_fit = truncate_cells(bm.note, note_w) if bm.note else ""
+            body.append(
+                f" {p_acc_b}{n_fit}{reset}{n_pad}  {p_inf}{t_str}{reset}  "
+                f"{p_txt}{f_fit}{reset}{f_pad}  {p_dim}{note_fit}{reset}"
             )
-        )
-        return buf.getvalue().rstrip("\n")
+        return "\n".join(self._box("Bookmarks", body, box_w, title_fg="primary"))

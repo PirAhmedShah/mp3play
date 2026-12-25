@@ -76,8 +76,11 @@ _SPECTRUM_INTERVAL_NS: int = 40_000_000  # 40ms (25 Hz)
 _SPECTRUM_QUEUE_MAXLEN: int = 64
 _SPECTRUM_HOLD_SECS: float = 0.25
 _FADE_STEP_MS: int = 25
+_EQ_BAND_PROPS: tuple[str, ...] = tuple(f"band{i}" for i in range(EQ_BAND_COUNT))
 _RELOAD_PREROLL_TIMEOUT_NS: int = 2 * Gst.SECOND
 _SEEK_RETRY_PREROLL_TIMEOUT_NS: int = 1 * Gst.SECOND
+_SEEK_SETTLE_TIMEOUT_SECS: float = 0.75
+_SEEK_MATCH_TOLERANCE_NS: int = 2 * Gst.SECOND
 
 _GST_INIT_LOCK = threading.Lock()
 _GST_INITIALIZED = False
@@ -203,6 +206,10 @@ class AudioEngine:
         self.settings.speed = self._speed
         self._generation: int = 0
         self._last_known_duration_ns: int | None = None
+        self._last_known_position_ns: int = 0
+        self._pending_seek_pos_ns: int | None = None
+        self._pending_seek_async_done: bool = False
+        self._pending_seek_deadline: float = 0.0
 
         # ReplayGain state (guarded by _rg_lock)
         self._rg_enabled: bool = bool(self.settings.replay_gain)
@@ -624,6 +631,10 @@ class AudioEngine:
             self._gapless_pending = False
             self._queued_next_path = None
             rate = self._speed
+            self._last_known_position_ns = start
+            self._pending_seek_pos_ns = None
+            self._pending_seek_async_done = False
+            self._pending_seek_deadline = 0.0
         self._last_known_duration_ns = None
 
         self._clear_spectrum_queue()
@@ -644,6 +655,7 @@ class AudioEngine:
                         self._last_known_duration_ns = int(dur)
                         if start > 0:
                             start = min(start, max(0, int(dur) - GST_SECOND))
+                    self._mark_seek_pending(start)
                     self._playbin.seek(
                         rate,
                         Gst.Format.TIME,
@@ -703,6 +715,10 @@ class AudioEngine:
             self._next_queued = False
             self._gapless_pending = False
             self._queued_next_path = None
+            self._last_known_position_ns = 0
+            self._pending_seek_pos_ns = None
+            self._pending_seek_async_done = False
+            self._pending_seek_deadline = 0.0
         self._last_known_duration_ns = None
         self._clear_spectrum_queue()
         self._playbin.set_state(Gst.State.NULL)
@@ -719,6 +735,10 @@ class AudioEngine:
             self._next_queued = False
             self._gapless_pending = False
             self._queued_next_path = None
+            self._last_known_position_ns = 0
+            self._pending_seek_pos_ns = None
+            self._pending_seek_async_done = False
+            self._pending_seek_deadline = 0.0
 
         self.cancel_fade()
 
@@ -760,17 +780,68 @@ class AudioEngine:
     # Seeking & timing
     # ------------------------------------------------------------------
 
+    def _mark_seek_pending(self, target_ns: int) -> None:
+        clamped = max(0, int(target_ns))
+        with self._state_lock:
+            self._last_known_position_ns = clamped
+            self._pending_seek_pos_ns = clamped
+            self._pending_seek_async_done = False
+            self._pending_seek_deadline = time.monotonic() + _SEEK_SETTLE_TIMEOUT_SECS
+
+    def _reset_position_tracking(self, pos_ns: int = 0) -> None:
+        clamped = max(0, int(pos_ns))
+        with self._state_lock:
+            self._last_known_position_ns = clamped
+            self._pending_seek_pos_ns = None
+            self._pending_seek_async_done = False
+            self._pending_seek_deadline = 0.0
+
     def position_ns(self) -> int:
-        """Return current playback position in nanoseconds (``0`` if stopped/unknown)."""
+        """Return current playback position in nanoseconds (``0`` if stopped/unknown).
+
+        Holds the pending seek target (or last known valid position) while a
+        flushing seek is in flight so UI progress bars and rapid relative seeks
+        never flicker back to ``0`` during GStreamer's async flush/preroll window.
+        """
         if self._closed or self._status == PlaybackStatus.STOPPED:
             return 0
+
         ok, pos = self._playbin.query_position(Gst.Format.TIME)
-        return max(0, int(pos)) if ok and pos >= 0 else 0
+        queried = int(pos) if ok and pos >= 0 else None
+
+        with self._state_lock:
+            pending = self._pending_seek_pos_ns
+            if pending is not None:
+                expired = time.monotonic() >= self._pending_seek_deadline
+                if queried is not None:
+                    near_target = (
+                        self._pending_seek_async_done
+                        and abs(queried - pending) <= _SEEK_MATCH_TOLERANCE_NS
+                        and (pending == 0 or queried > 0)
+                    )
+                    if near_target or expired:
+                        self._pending_seek_pos_ns = None
+                        self._pending_seek_async_done = False
+                        self._last_known_position_ns = queried
+                        return queried
+                elif expired:
+                    self._pending_seek_pos_ns = None
+                    self._pending_seek_async_done = False
+                    return self._last_known_position_ns
+                return pending
+
+            if queried is not None:
+                self._last_known_position_ns = queried
+                return queried
+            return self._last_known_position_ns
 
     def duration_ns(self) -> int | None:
         """Return current track duration in nanoseconds, or ``None`` if unknown."""
         if self._closed or self._status == PlaybackStatus.STOPPED:
             return None
+        cached = self._last_known_duration_ns
+        if cached is not None:
+            return cached
         ok, dur = self._playbin.query_duration(Gst.Format.TIME)
         if ok and dur > 0:
             dur_int = int(dur)
@@ -814,6 +885,7 @@ class AudioEngine:
                     self._last_known_duration_ns = int(dur)
                     if clamp_to_dur:
                         clamped = min(clamped, max(0, int(dur) - GST_SECOND))
+                self._mark_seek_pending(clamped)
                 self._playbin.seek(
                     rate,
                     Gst.Format.TIME,
@@ -849,6 +921,7 @@ class AudioEngine:
             ret, _st, _pend = self._playbin.get_state(_SEEK_RETRY_PREROLL_TIMEOUT_NS)
             if ret != Gst.StateChangeReturn.FAILURE:
                 self._clear_spectrum_queue()
+                self._mark_seek_pending(pos_ns)
                 ok = self._playbin.seek(
                     rate,
                     Gst.Format.TIME,
@@ -891,7 +964,14 @@ class AudioEngine:
             dur = self.duration_ns()
             if dur is not None and dur > 0:
                 target = min(target, max(0, dur - GST_SECOND))
-            self._perform_rate_seek(rate, target)
+            with self._state_lock:
+                prev_pos = self._last_known_position_ns
+            self._mark_seek_pending(target)
+            if not self._perform_rate_seek(rate, target):
+                with self._state_lock:
+                    self._pending_seek_pos_ns = None
+                    self._pending_seek_async_done = False
+                    self._last_known_position_ns = prev_pos
 
         cb = self.on_seeked
         if cb is not None and not self._closed:
@@ -1027,7 +1107,11 @@ class AudioEngine:
                     clamp_to_dur=True,
                 )
             else:
-                self._perform_rate_seek(clamped, pos)
+                self._mark_seek_pending(pos)
+                if not self._perform_rate_seek(clamped, pos):
+                    with self._state_lock:
+                        self._pending_seek_pos_ns = None
+                        self._pending_seek_async_done = False
 
         return clamped
 
@@ -1072,14 +1156,19 @@ class AudioEngine:
     def _apply_eq_hardware(self) -> None:
         enabled = self.settings.eq_enabled
         bands = self.settings.eq_bands
-        for idx in range(EQ_BAND_COUNT):
-            self._eq.set_property(f"band{idx}", bands[idx] if enabled else 0.0)
+        eq_set = self._eq.set_property
+        if enabled:
+            for prop_name, gain in zip(_EQ_BAND_PROPS, bands):
+                eq_set(prop_name, gain)
+        else:
+            for prop_name in _EQ_BAND_PROPS:
+                eq_set(prop_name, 0.0)
 
     def get_eq_band_hardware(self, band_idx: int) -> float:
         """Read the active gain (dB) currently applied to ``equalizer-10bands``."""
         if isinstance(band_idx, bool) or not 0 <= int(band_idx) < EQ_BAND_COUNT:
             raise ValueError(f"EQ band index out of range (0-{EQ_BAND_COUNT - 1}): {band_idx!r}")
-        return float(self._eq.get_property(f"band{int(band_idx)}"))
+        return float(self._eq.get_property(_EQ_BAND_PROPS[int(band_idx)]))
 
     def set_eq_enabled(self, enabled: bool) -> bool:
         """Enable or bypass the 10-band equalizer while preserving band values."""
@@ -1098,7 +1187,7 @@ class AudioEngine:
         self.settings.eq_bands[band_idx] = clamped
         self.settings.eq_preset = "custom"
         if self.settings.eq_enabled:
-            self._eq.set_property(f"band{band_idx}", clamped)
+            self._eq.set_property(_EQ_BAND_PROPS[band_idx], clamped)
         return clamped
 
     def set_eq_bands(
@@ -1202,17 +1291,15 @@ class AudioEngine:
                         # Fallback for unsynced sinks (e.g. fakesink sync=false)
                         chosen = q.popleft()[1]
 
-        now_mono = time.monotonic()
         if chosen is not None:
             self._last_spectrum_mags = chosen
-            self._last_spectrum_mono = now_mono
+            self._last_spectrum_mono = time.monotonic()
             return self.spectrum.process(chosen, num_bars)
 
-        if (
-            self._last_spectrum_mags is not None
-            and (now_mono - self._last_spectrum_mono) < _SPECTRUM_HOLD_SECS
-        ):
-            return self.spectrum.process(self._last_spectrum_mags, num_bars)
+        if self._last_spectrum_mags is not None:
+            if (time.monotonic() - self._last_spectrum_mono) < _SPECTRUM_HOLD_SECS:
+                return self.spectrum.process(self._last_spectrum_mags, num_bars)
+            self._last_spectrum_mags = None
 
         return self.spectrum.decay(num_bars)
 
@@ -1269,6 +1356,7 @@ class AudioEngine:
             and abs(cur_speed - 1.0) > 1e-6
         ):
             # Explicitly seek to 0 (never query_position(), which can still report track 1 end)
+            self._mark_seek_pending(0)
             self._perform_rate_seek(cur_speed, 0)
         return False
 
@@ -1360,12 +1448,26 @@ class AudioEngine:
             if was_gapless:
                 # Do NOT clear _spectrum_queue on gapless STREAM_START!
                 self._last_known_duration_ns = None
+                self._reset_position_tracking(0)
                 self._consecutive_errors = 0
                 if abs(speed - 1.0) > 1e-6:
                     GLib.idle_add(self._reapply_speed_after_gapless, gen, speed)
                 cb = self.on_gapless_advance
                 if cb is not None and not self._closed:
                     cb()
+            return True
+
+        if mtype == Gst.MessageType.DURATION_CHANGED:
+            with self._state_lock:
+                if not self._next_queued:
+                    self._last_known_duration_ns = None
+            return True
+
+        if mtype == Gst.MessageType.ASYNC_DONE:
+            if msg.src == self._playbin:
+                with self._state_lock:
+                    if self._pending_seek_pos_ns is not None:
+                        self._pending_seek_async_done = True
             return True
 
         if mtype == Gst.MessageType.STATE_CHANGED:
@@ -1412,6 +1514,10 @@ class AudioEngine:
                 self._gapless_pending = False
                 self._queued_next_path = None
                 self._generation += 1
+                self._last_known_position_ns = 0
+                self._pending_seek_pos_ns = None
+                self._pending_seek_async_done = False
+                self._pending_seek_deadline = 0.0
             self._consecutive_errors += 1
             self._clear_spectrum_queue()
             self._playbin.set_state(Gst.State.NULL)

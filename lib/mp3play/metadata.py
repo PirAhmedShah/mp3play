@@ -16,22 +16,19 @@ import os
 import re
 import struct
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import gi
+if TYPE_CHECKING:
+    from gi.repository import GLib, Gst, GstPbutils, GstTag
+else:
+    GLib: Any = None
+    Gst: Any = None
+    GstPbutils: Any = None
+    GstTag: Any = None
 
-gi.require_version("Gst", "1.0")
-gi.require_version("GstPbutils", "1.0")
-gi.require_version("GstTag", "1.0")
-from gi.repository import GLib, Gst, GstPbutils, GstTag  # noqa: E402
-
-try:
-    import mutagen as _mutagen  # type: ignore[import-not-found]
-
-    HAS_MUTAGEN: bool = True
-except ImportError:
-    _mutagen = None
-    HAS_MUTAGEN = False
+_mutagen: Any = None
+_MUTAGEN_LOADED: bool = False
+_url_quote: Any = None
 
 from .config import MetadataCache  # noqa: E402
 from .models import Track, TrackMetadata  # noqa: E402
@@ -52,27 +49,132 @@ __all__ = [
 DEFAULT_DISCOVER_TIMEOUT_NS: int = 5 * GST_SECOND
 _MAX_MP3_VBR_WALK_BYTES: int = 512 * 1024  # Walk frames for small headerless VBR MP3s
 _MAX_MP3_SYNC_SCAN_BYTES: int = 16 * 1024
+_MAX_ID3_BUFFERED_BYTES: int = 64 * 1024  # Read small ID3v2 tags in one syscall
 _MAX_OGG_TAIL_SCAN_BYTES: int = 65536
 _MAX_COVER_BYTES: int = 20 * 1024 * 1024  # 20 MiB sanity cap against corrupt headers
 _CLOCK_TIME_MAX: int = (1 << 63) - 1
+_IS_POSIX: bool = os.name == "posix"
+# Exact safe ASCII character set matching GLib.filename_to_uri() on POSIX.
+_URI_SAFE_CHARS: str = "/!$&'()*+,-.:=@~"
 
 _GST_INIT_LOCK = threading.Lock()
+_GST_LOADED = False
 _GST_INITIALIZED = False
+
+
+def _fast_abspath(path: str | os.PathLike[str]) -> str:
+    raw = path if type(path) is str else os.fspath(path)
+    if (
+        _IS_POSIX
+        and raw
+        and raw[0] == "/"
+        and "//" not in raw
+        and "/." not in raw
+        and (len(raw) == 1 or raw[-1] != "/")
+    ):
+        return raw
+    return os.path.abspath(raw)
+
+
+def _load_gst() -> None:
+    """Lazily import PyGObject GStreamer bindings on first use."""
+    global _GST_LOADED, GLib, Gst, GstPbutils, GstTag
+    if _GST_LOADED:
+        return
+    with _GST_INIT_LOCK:
+        if not _GST_LOADED:
+            import gi
+
+            gi.require_version("Gst", "1.0")
+            gi.require_version("GstPbutils", "1.0")
+            gi.require_version("GstTag", "1.0")
+            from gi.repository import (
+                GLib as _GLib,
+                Gst as _Gst,
+                GstPbutils as _GstPbutils,
+                GstTag as _GstTag,
+            )
+
+            GLib = _GLib
+            Gst = _Gst
+            GstPbutils = _GstPbutils
+            GstTag = _GstTag
+            _GST_LOADED = True
 
 
 def _ensure_gst_init() -> None:
     global _GST_INITIALIZED
     if _GST_INITIALIZED:
         return
+    _load_gst()
     with _GST_INIT_LOCK:
         if not _GST_INITIALIZED:
             Gst.init(None)
             _GST_INITIALIZED = True
 
 
+def _ensure_mutagen() -> bool:
+    """Lazily probe optional ``mutagen`` dependency on first need."""
+    global _mutagen, _MUTAGEN_LOADED
+    if "HAS_MUTAGEN" in globals():
+        return bool(globals()["HAS_MUTAGEN"]) and _mutagen is not None
+    if not _MUTAGEN_LOADED:
+        with _GST_INIT_LOCK:
+            if not _MUTAGEN_LOADED:
+                try:
+                    import mutagen as _m  # type: ignore[import-not-found]
+
+                    _mutagen = _m
+                    globals()["HAS_MUTAGEN"] = True
+                except ImportError:
+                    _mutagen = None
+                    globals()["HAS_MUTAGEN"] = False
+                _MUTAGEN_LOADED = True
+    return bool(globals().get("HAS_MUTAGEN", False)) and _mutagen is not None
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HAS_MUTAGEN":
+        _ensure_mutagen()
+        return globals()["HAS_MUTAGEN"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _copy_metadata(meta: TrackMetadata) -> TrackMetadata:
+    """Fast slot-wise copy of ``TrackMetadata`` without dict round-trip overhead."""
+    return TrackMetadata(
+        title=meta.title,
+        artist=meta.artist,
+        album=meta.album,
+        album_artist=meta.album_artist,
+        genre=meta.genre,
+        year=meta.year,
+        track_number=meta.track_number,
+        disc_number=meta.disc_number,
+        duration_ns=meta.duration_ns,
+        bitrate=meta.bitrate,
+        sample_rate=meta.sample_rate,
+        channels=meta.channels,
+        codec=meta.codec,
+        has_cover=meta.has_cover,
+        cover_mime=meta.cover_mime,
+        mtime=meta.mtime,
+        file_size=meta.file_size,
+        discovered=meta.discovered,
+    )
+
+
 def path_to_uri(path: str) -> str:
     """Convert a local filesystem path to a properly percent-encoded ``file://`` URI."""
-    abs_path = os.path.abspath(os.fspath(path))
+    abs_path = _fast_abspath(path)
+    if _IS_POSIX:
+        global _url_quote
+        if _url_quote is None:
+            from urllib.parse import quote as _quote
+
+            _url_quote = _quote
+        return "file://" + _url_quote(abs_path, safe=_URI_SAFE_CHARS)
+    _load_gst()
     return GLib.filename_to_uri(abs_path, None)
 
 
@@ -284,28 +386,29 @@ def _parse_apic_payload(payload: bytes) -> tuple[int, str, bytes] | None:
     return (pic_type, mime, img_data)
 
 
-def _decode_mpeg_header(hdr: bytes) -> tuple[int, int, int, int, int, int, int] | None:
-    """Decode a 4-byte MPEG audio frame header.
-
-    Returns ``(version_id, layer, bitrate_kbps, sample_rate, channels, samples_per_frame, frame_len)``
-    or ``None`` if invalid.
-    """
-    if len(hdr) < 4:
+def _decode_mpeg_header_at(
+    buf: bytes, off: int
+) -> tuple[int, int, int, int, int, int, int] | None:
+    """Decode a 4-byte MPEG audio frame header at ``buf[off:off+4]`` without slicing."""
+    if off + 4 > len(buf):
         return None
-    b0, b1, b2, b3 = hdr[0], hdr[1], hdr[2], hdr[3]
+    b0 = buf[off]
+    b1 = buf[off + 1]
     if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
         return None
     version_id = (b1 >> 3) & 0x03
     layer_bits = (b1 >> 1) & 0x03
     if version_id == 1 or layer_bits == 0:
         return None
+    b2 = buf[off + 2]
+    b3 = buf[off + 3]
     layer = 4 - layer_bits  # 1, 2, or 3
     version_group = 1 if version_id == 3 else 2
 
     br_idx = (b2 >> 4) & 0x0F
     sr_idx = (b2 >> 2) & 0x03
     padding = (b2 >> 1) & 0x01
-    if br_idx in (0, 15) or sr_idx == 3:
+    if br_idx == 0 or br_idx == 15 or sr_idx == 3:
         return None
 
     bitrate_kbps = _MPEG_BITRATES[(version_group, layer)][br_idx]
@@ -313,23 +416,34 @@ def _decode_mpeg_header(hdr: bytes) -> tuple[int, int, int, int, int, int, int] 
     if bitrate_kbps <= 0 or sample_rate <= 0:
         return None
 
-    channel_mode = (b3 >> 6) & 0x03
-    channels = 1 if channel_mode == 3 else 2
+    channels = 1 if ((b3 >> 6) & 0x03) == 3 else 2
 
-    if layer == 1:
-        samples_per_frame = 384
-        frame_len = ((12 * bitrate_kbps * 1000) // sample_rate + padding) * 4
+    if layer == 3:
+        if version_id == 3:
+            samples_per_frame = 1152
+            frame_len = (144000 * bitrate_kbps) // sample_rate + padding
+        else:
+            samples_per_frame = 576
+            frame_len = (72000 * bitrate_kbps) // sample_rate + padding
     elif layer == 2:
         samples_per_frame = 1152
-        frame_len = (144 * bitrate_kbps * 1000) // sample_rate + padding
-    else:  # layer == 3
-        samples_per_frame = 1152 if version_id == 3 else 576
-        coeff = 144 if version_id == 3 else 72
-        frame_len = (coeff * bitrate_kbps * 1000) // sample_rate + padding
+        frame_len = (144000 * bitrate_kbps) // sample_rate + padding
+    else:  # layer == 1
+        samples_per_frame = 384
+        frame_len = ((12000 * bitrate_kbps) // sample_rate + padding) * 4
 
     if frame_len < 4:
         return None
     return (version_id, layer, bitrate_kbps, sample_rate, channels, samples_per_frame, frame_len)
+
+
+def _decode_mpeg_header(hdr: bytes) -> tuple[int, int, int, int, int, int, int] | None:
+    """Decode a 4-byte MPEG audio frame header.
+
+    Returns ``(version_id, layer, bitrate_kbps, sample_rate, channels, samples_per_frame, frame_len)``
+    or ``None`` if invalid.
+    """
+    return _decode_mpeg_header_at(hdr, 0)
 
 
 def _parse_mp3_audio_info(
@@ -346,38 +460,42 @@ def _parse_mp3_audio_info(
 
     fh.seek(audio_start)
     scan_buf = fh.read(min(_MAX_MP3_SYNC_SCAN_BYTES, audio_size))
-    if len(scan_buf) < 4:
+    scan_len = len(scan_buf)
+    if scan_len < 4:
         return None
 
     first_offset = -1
+    local_first = -1
     first_hdr: tuple[int, int, int, int, int, int, int] | None = None
-    limit = len(scan_buf) - 3
+    limit = scan_len - 3
+    scan_find = scan_buf.find
 
-    for i in range(limit):
-        if scan_buf[i] != 0xFF or (scan_buf[i + 1] & 0xE0) != 0xE0:
-            continue
-        decoded = _decode_mpeg_header(scan_buf[i : i + 4])
-        if decoded is None:
-            continue
-        ver_id, layer, _br, sr, _ch, _spf, flen = decoded
-        # Verify either a Xing/Info/VBRI header inside this frame OR a valid next frame sync
-        next_pos = audio_start + i + flen
-        valid = False
-        if i + flen + 4 <= len(scan_buf):
-            nxt = _decode_mpeg_header(scan_buf[i + flen : i + flen + 4])
-            if nxt is not None and nxt[0] == ver_id and nxt[1] == layer and nxt[3] == sr:
-                valid = True
-        elif next_pos + 4 <= audio_end:
-            fh.seek(next_pos)
-            nxt = _decode_mpeg_header(fh.read(4))
-            if nxt is not None and nxt[0] == ver_id and nxt[1] == layer and nxt[3] == sr:
-                valid = True
-        elif next_pos == audio_end:
-            valid = True
-        if valid:
-            first_offset = audio_start + i
-            first_hdr = decoded
-            break
+    i = scan_find(b"\xff", 0, limit)
+    while i >= 0:
+        if (scan_buf[i + 1] & 0xE0) == 0xE0:
+            decoded = _decode_mpeg_header_at(scan_buf, i)
+            if decoded is not None:
+                ver_id, layer, _br, sr, _ch, _spf, flen = decoded
+                next_local = i + flen
+                next_pos = audio_start + next_local
+                valid = False
+                if next_local + 4 <= scan_len:
+                    nxt = _decode_mpeg_header_at(scan_buf, next_local)
+                    if nxt is not None and nxt[0] == ver_id and nxt[1] == layer and nxt[3] == sr:
+                        valid = True
+                elif next_pos + 4 <= audio_end:
+                    fh.seek(next_pos)
+                    nxt = _decode_mpeg_header_at(fh.read(4), 0)
+                    if nxt is not None and nxt[0] == ver_id and nxt[1] == layer and nxt[3] == sr:
+                        valid = True
+                elif next_pos == audio_end:
+                    valid = True
+                if valid:
+                    local_first = i
+                    first_offset = audio_start + i
+                    first_hdr = decoded
+                    break
+        i = scan_find(b"\xff", i + 1, limit)
 
     if first_hdr is None or first_offset < 0:
         return None
@@ -385,9 +503,13 @@ def _parse_mp3_audio_info(
     ver_id, layer, first_br, sample_rate, channels, spf, first_flen = first_hdr
     codec = f"{_MPEG_VERSION_NAMES.get(ver_id, 'MPEG')} {_MPEG_LAYER_NAMES.get(layer, '')}".strip()
 
-    # Check for Xing / Info / VBRI header inside first frame
-    fh.seek(first_offset)
-    first_frame = fh.read(min(first_flen, 256))
+    # Check for Xing / Info / VBRI header inside first frame (reusing scan_buf when possible)
+    want = min(first_flen, 256)
+    if local_first + want <= scan_len:
+        first_frame = scan_buf[local_first : local_first + want]
+    else:
+        fh.seek(first_offset)
+        first_frame = fh.read(want)
     if layer == 3 and len(first_frame) >= 4:
         has_crc = (first_frame[1] & 0x01) == 0
         if ver_id == 3:  # MPEG-1
@@ -437,19 +559,25 @@ def _parse_mp3_audio_info(
                     "codec": codec,
                 }
 
-    # No Xing/Info/VBRI header: inspect consecutive frames to detect CBR vs VBR
+    # No Xing/Info/VBRI header: inspect consecutive frames (reusing scan_buf!) to detect CBR vs VBR
     is_vbr = False
     pos = first_offset + first_flen
+    local_pos = local_first + first_flen
     checked = 1
     while checked < 24 and pos + 4 <= audio_end:
-        fh.seek(pos)
-        nxt = _decode_mpeg_header(fh.read(4))
+        if local_pos + 4 <= scan_len:
+            nxt = _decode_mpeg_header_at(scan_buf, local_pos)
+        else:
+            fh.seek(pos)
+            nxt = _decode_mpeg_header_at(fh.read(4), 0)
         if nxt is None or nxt[0] != ver_id or nxt[1] != layer or nxt[3] != sample_rate:
             break
         if nxt[2] != first_br:
             is_vbr = True
             break
-        pos += nxt[6]
+        flen_n = nxt[6]
+        pos += flen_n
+        local_pos += flen_n
         checked += 1
 
     eff_audio_size = audio_end - first_offset
@@ -466,13 +594,17 @@ def _parse_mp3_audio_info(
 
     # Headerless VBR: exact frame walk for small files; defer huge files to Discoverer
     if eff_audio_size <= _MAX_MP3_VBR_WALK_BYTES:
-        fh.seek(first_offset)
-        blob = fh.read(eff_audio_size)
+        if local_first + eff_audio_size <= scan_len:
+            blob = scan_buf[local_first : local_first + eff_audio_size]
+        else:
+            fh.seek(first_offset)
+            blob = fh.read(eff_audio_size)
         p = 0
+        blob_len = len(blob)
         frame_count = 0
         total_samples = 0
-        while p + 4 <= len(blob):
-            h = _decode_mpeg_header(blob[p : p + 4])
+        while p + 4 <= blob_len:
+            h = _decode_mpeg_header_at(blob, p)
             if h is None:
                 break
             frame_count += 1
@@ -535,6 +667,43 @@ class _FastParseResult:
 _ID3_TEXT_FRAMES: frozenset[str] = frozenset(
     {"TIT2", "TPE1", "TALB", "TPE2", "TCON", "TDRC", "TYER", "TRCK", "TPOS"}
 )
+_ID3_TEXT_FRAMES_BYTES: frozenset[bytes] = frozenset(
+    {b"TIT2", b"TPE1", b"TALB", b"TPE2", b"TCON", b"TDRC", b"TYER", b"TRCK", b"TPOS"}
+)
+
+
+def _apply_id3_text_frame(fid: bytes, raw_body: bytes, meta: TrackMetadata) -> None:
+    if not raw_body:
+        return
+    val = _decode_id3_text(raw_body[0], raw_body[1:])
+    if not val:
+        return
+    if fid == b"TIT2":
+        if not meta.title:
+            meta.title = val
+    elif fid == b"TPE1":
+        if not meta.artist:
+            meta.artist = val
+    elif fid == b"TALB":
+        if not meta.album:
+            meta.album = val
+    elif fid == b"TPE2":
+        if not meta.album_artist:
+            meta.album_artist = val
+    elif fid == b"TCON":
+        if not meta.genre:
+            meta.genre = _normalize_genre(val)
+    elif fid == b"TDRC":
+        meta.year = val
+    elif fid == b"TYER":
+        if not meta.year:
+            meta.year = val
+    elif fid == b"TRCK":
+        if meta.track_number is None:
+            meta.track_number = _parse_int_prefix(val)
+    elif fid == b"TPOS":
+        if meta.disc_number is None:
+            meta.disc_number = _parse_int_prefix(val)
 
 
 def _parse_mp3_internal(
@@ -557,7 +726,6 @@ def _parse_mp3_internal(
     cover_mime = ""
     best_cover_is_front = False
     audio_start = 0
-    has_id3v2 = False
 
     try:
         with open(path, "rb") as fh:
@@ -574,133 +742,231 @@ def _parse_mp3_internal(
                 tag_size = _decode_synchsafe(hdr[6:10])
                 if tag_size is None or 10 + tag_size > file_size:
                     return None
-                has_id3v2 = True
                 tag_end = 10 + tag_size
                 has_footer = major == 4 and bool(flags & 0x10)
                 audio_start = tag_end + (10 if has_footer else 0)
 
-                # Optional extended header (flag 0x40)
-                if flags & 0x40:
-                    ext_raw = fh.read(4)
-                    if len(ext_raw) < 4:
+                if tag_size <= _MAX_ID3_BUFFERED_BYTES:
+                    # Fast in-memory parse: one read() for the whole ID3v2 tag
+                    tag_buf = fh.read(tag_size)
+                    if len(tag_buf) < tag_size:
                         return None
-                    if major == 3:
-                        ext_size = struct.unpack(">I", ext_raw)[0]
-                        if fh.tell() + ext_size > tag_end:
+                    pos = 0
+                    if flags & 0x40:
+                        if pos + 4 > tag_size:
                             return None
-                        fh.seek(ext_size, os.SEEK_CUR)
-                    else:
-                        ext_size = _decode_synchsafe(ext_raw)
-                        if ext_size is None or ext_size < 6 or fh.tell() + (ext_size - 4) > tag_end:
-                            return None
-                        fh.seek(ext_size - 4, os.SEEK_CUR)
-
-                while fh.tell() + 10 <= tag_end:
-                    fhdr = fh.read(10)
-                    if len(fhdr) < 10 or fhdr[0] == 0:
-                        break
-                    fid_bytes = fhdr[:4]
-                    if not all(48 <= b <= 57 or 65 <= b <= 90 for b in fid_bytes):
-                        break
-                    fid = fid_bytes.decode("ascii")
-                    if major == 4:
-                        fsize = _decode_synchsafe(fhdr[4:8])
-                        if fsize is None:
-                            return None
-                    else:
-                        fsize = struct.unpack(">I", fhdr[4:8])[0]
-                    fflags = struct.unpack(">H", fhdr[8:10])[0]
-                    frame_end = fh.tell() + fsize
-                    if fsize <= 0 or frame_end > tag_end:
-                        break
-
-                    # Handle frame-level compression/encryption/unsync/grouping flags cleanly
-                    if major == 3:
-                        if fflags & 0x00C0:  # compression/encryption
-                            if fid in _ID3_TEXT_FRAMES or (extract_cover and fid == "APIC"):
+                        if major == 3:
+                            ext_size = struct.unpack_from(">I", tag_buf, pos)[0]
+                            pos += 4 + ext_size
+                            if pos > tag_size:
                                 return None
-                            fh.seek(frame_end)
-                            continue
-                        if fflags & 0x0020:  # grouping identity (1 byte)
-                            if fsize < 1:
-                                fh.seek(frame_end)
-                                continue
-                            fh.seek(1, os.SEEK_CUR)
-                            fsize -= 1
-                    if major == 4:
-                        if fflags & 0x000E:  # compression/encryption/unsync on frame
-                            if fid in _ID3_TEXT_FRAMES or (extract_cover and fid == "APIC"):
-                                return None
-                            fh.seek(frame_end)
-                            continue
-                        if fflags & 0x0040:  # grouping identity (1 byte)
-                            if fsize < 1:
-                                fh.seek(frame_end)
-                                continue
-                            fh.seek(1, os.SEEK_CUR)
-                            fsize -= 1
-                        if fflags & 0x0001:  # data length indicator (4 bytes)
-                            if fsize < 4:
-                                fh.seek(frame_end)
-                                continue
-                            fh.seek(4, os.SEEK_CUR)
-                            fsize -= 4
-
-                    if fid in _ID3_TEXT_FRAMES:
-                        if fsize > 65536:
-                            fh.seek(frame_end)
-                            continue
-                        raw_body = fh.read(fsize)
-                        if len(raw_body) >= 1:
-                            val = _decode_id3_text(raw_body[0], raw_body[1:])
-                            if val:
-                                if fid == "TIT2" and not meta.title:
-                                    meta.title = val
-                                elif fid == "TPE1" and not meta.artist:
-                                    meta.artist = val
-                                elif fid == "TALB" and not meta.album:
-                                    meta.album = val
-                                elif fid == "TPE2" and not meta.album_artist:
-                                    meta.album_artist = val
-                                elif fid == "TCON" and not meta.genre:
-                                    meta.genre = _normalize_genre(val)
-                                elif fid == "TDRC":
-                                    meta.year = val
-                                elif fid == "TYER" and not meta.year:
-                                    meta.year = val
-                                elif fid == "TRCK" and meta.track_number is None:
-                                    meta.track_number = _parse_int_prefix(val)
-                                elif fid == "TPOS" and meta.disc_number is None:
-                                    meta.disc_number = _parse_int_prefix(val)
-                    elif fid == "APIC":
-                        if extract_cover and not best_cover_is_front and fsize <= _MAX_COVER_BYTES:
-                            parsed_apic = _parse_apic_payload(fh.read(fsize))
-                            if parsed_apic is not None:
-                                meta.has_cover = True
-                                pic_type, mime, img_bytes = parsed_apic
-                                if pic_type == 3 or not cover_bytes:
-                                    cover_bytes = img_bytes
-                                    cover_mime = mime
-                                    meta.cover_mime = mime
-                                    if pic_type == 3:
-                                        best_cover_is_front = True
                         else:
-                            # Fast path: peek MIME only, then seek past image bytes!
-                            peek = fh.read(min(fsize, 64))
-                            if len(peek) >= 4:
-                                z = peek.find(b"\x00", 1)
-                                raw_m = (
-                                    peek[1:z].decode("latin-1", errors="replace").strip()
-                                    if z >= 1
-                                    else ""
+                            ext_size = _decode_synchsafe(tag_buf[pos : pos + 4])
+                            if ext_size is None or ext_size < 6 or pos + ext_size > tag_size:
+                                return None
+                            pos += ext_size
+
+                    unpack_u32 = struct.unpack_from
+                    text_frames = _ID3_TEXT_FRAMES_BYTES
+                    while pos + 10 <= tag_size:
+                        b0 = tag_buf[pos]
+                        if b0 == 0:
+                            break
+                        b1 = tag_buf[pos + 1]
+                        b2 = tag_buf[pos + 2]
+                        b3 = tag_buf[pos + 3]
+                        if not (
+                            (48 <= b0 <= 57 or 65 <= b0 <= 90)
+                            and (48 <= b1 <= 57 or 65 <= b1 <= 90)
+                            and (48 <= b2 <= 57 or 65 <= b2 <= 90)
+                            and (48 <= b3 <= 57 or 65 <= b3 <= 90)
+                        ):
+                            break
+                        fid_bytes = tag_buf[pos : pos + 4]
+                        if major == 4:
+                            s0, s1, s2, s3 = (
+                                tag_buf[pos + 4],
+                                tag_buf[pos + 5],
+                                tag_buf[pos + 6],
+                                tag_buf[pos + 7],
+                            )
+                            if (s0 | s1 | s2 | s3) & 0x80:
+                                return None
+                            fsize = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3
+                        else:
+                            fsize = unpack_u32(">I", tag_buf, pos + 4)[0]
+                        fflags = (tag_buf[pos + 8] << 8) | tag_buf[pos + 9]
+                        body_start = pos + 10
+                        frame_end = body_start + fsize
+                        if fsize <= 0 or frame_end > tag_size:
+                            break
+
+                        if fflags:
+                            if major == 3:
+                                if fflags & 0x00C0:
+                                    if fid_bytes in text_frames or (extract_cover and fid_bytes == b"APIC"):
+                                        return None
+                                    pos = frame_end
+                                    continue
+                                if fflags & 0x0020:
+                                    if fsize < 1:
+                                        pos = frame_end
+                                        continue
+                                    body_start += 1
+                                    fsize -= 1
+                            else:
+                                if fflags & 0x000E:
+                                    if fid_bytes in text_frames or (extract_cover and fid_bytes == b"APIC"):
+                                        return None
+                                    pos = frame_end
+                                    continue
+                                if fflags & 0x0040:
+                                    if fsize < 1:
+                                        pos = frame_end
+                                        continue
+                                    body_start += 1
+                                    fsize -= 1
+                                if fflags & 0x0001:
+                                    if fsize < 4:
+                                        pos = frame_end
+                                        continue
+                                    body_start += 4
+                                    fsize -= 4
+
+                        if fid_bytes in text_frames:
+                            if fsize <= 65536:
+                                _apply_id3_text_frame(
+                                    fid_bytes, tag_buf[body_start:frame_end], meta
                                 )
-                                if raw_m != "-->":
+                        elif fid_bytes == b"APIC":
+                            if extract_cover and not best_cover_is_front and fsize <= _MAX_COVER_BYTES:
+                                parsed_apic = _parse_apic_payload(tag_buf[body_start:frame_end])
+                                if parsed_apic is not None:
                                     meta.has_cover = True
-                                    if not meta.cover_mime and raw_m:
-                                        meta.cover_mime = _normalize_mime(raw_m)
-                        fh.seek(frame_end)
-                    else:
-                        fh.seek(frame_end)
+                                    pic_type, mime, img_bytes = parsed_apic
+                                    if pic_type == 3 or not cover_bytes:
+                                        cover_bytes = img_bytes
+                                        cover_mime = mime
+                                        meta.cover_mime = mime
+                                        if pic_type == 3:
+                                            best_cover_is_front = True
+                            else:
+                                peek_end = min(frame_end, body_start + 64)
+                                if peek_end - body_start >= 4:
+                                    z = tag_buf.find(b"\x00", body_start + 1, peek_end)
+                                    raw_m = (
+                                        tag_buf[body_start + 1 : z]
+                                        .decode("latin-1", errors="replace")
+                                        .strip()
+                                        if z >= body_start + 1
+                                        else ""
+                                    )
+                                    if raw_m != "-->":
+                                        meta.has_cover = True
+                                        if not meta.cover_mime and raw_m:
+                                            meta.cover_mime = _normalize_mime(raw_m)
+                        pos = frame_end
+                else:
+                    # Streaming path for large ID3v2 tags (skips big embedded covers without reading)
+                    if flags & 0x40:
+                        ext_raw = fh.read(4)
+                        if len(ext_raw) < 4:
+                            return None
+                        if major == 3:
+                            ext_size = struct.unpack(">I", ext_raw)[0]
+                            if fh.tell() + ext_size > tag_end:
+                                return None
+                            fh.seek(ext_size, os.SEEK_CUR)
+                        else:
+                            ext_size = _decode_synchsafe(ext_raw)
+                            if ext_size is None or ext_size < 6 or fh.tell() + (ext_size - 4) > tag_end:
+                                return None
+                            fh.seek(ext_size - 4, os.SEEK_CUR)
+
+                    text_frames = _ID3_TEXT_FRAMES_BYTES
+                    while fh.tell() + 10 <= tag_end:
+                        fhdr = fh.read(10)
+                        if len(fhdr) < 10 or fhdr[0] == 0:
+                            break
+                        fid_bytes = fhdr[:4]
+                        if not all(48 <= b <= 57 or 65 <= b <= 90 for b in fid_bytes):
+                            break
+                        if major == 4:
+                            fsize = _decode_synchsafe(fhdr[4:8])
+                            if fsize is None:
+                                return None
+                        else:
+                            fsize = struct.unpack(">I", fhdr[4:8])[0]
+                        fflags = struct.unpack(">H", fhdr[8:10])[0]
+                        frame_end = fh.tell() + fsize
+                        if fsize <= 0 or frame_end > tag_end:
+                            break
+
+                        if major == 3:
+                            if fflags & 0x00C0:
+                                if fid_bytes in text_frames or (extract_cover and fid_bytes == b"APIC"):
+                                    return None
+                                fh.seek(frame_end)
+                                continue
+                            if fflags & 0x0020:
+                                if fsize < 1:
+                                    fh.seek(frame_end)
+                                    continue
+                                fh.seek(1, os.SEEK_CUR)
+                                fsize -= 1
+                        if major == 4:
+                            if fflags & 0x000E:
+                                if fid_bytes in text_frames or (extract_cover and fid_bytes == b"APIC"):
+                                    return None
+                                fh.seek(frame_end)
+                                continue
+                            if fflags & 0x0040:
+                                if fsize < 1:
+                                    fh.seek(frame_end)
+                                    continue
+                                fh.seek(1, os.SEEK_CUR)
+                                fsize -= 1
+                            if fflags & 0x0001:
+                                if fsize < 4:
+                                    fh.seek(frame_end)
+                                    continue
+                                fh.seek(4, os.SEEK_CUR)
+                                fsize -= 4
+
+                        if fid_bytes in text_frames:
+                            if fsize > 65536:
+                                fh.seek(frame_end)
+                                continue
+                            raw_body = fh.read(fsize)
+                            _apply_id3_text_frame(fid_bytes, raw_body, meta)
+                        elif fid_bytes == b"APIC":
+                            if extract_cover and not best_cover_is_front and fsize <= _MAX_COVER_BYTES:
+                                parsed_apic = _parse_apic_payload(fh.read(fsize))
+                                if parsed_apic is not None:
+                                    meta.has_cover = True
+                                    pic_type, mime, img_bytes = parsed_apic
+                                    if pic_type == 3 or not cover_bytes:
+                                        cover_bytes = img_bytes
+                                        cover_mime = mime
+                                        meta.cover_mime = mime
+                                        if pic_type == 3:
+                                            best_cover_is_front = True
+                            else:
+                                peek = fh.read(min(fsize, 64))
+                                if len(peek) >= 4:
+                                    z = peek.find(b"\x00", 1)
+                                    raw_m = (
+                                        peek[1:z].decode("latin-1", errors="replace").strip()
+                                        if z >= 1
+                                        else ""
+                                    )
+                                    if raw_m != "-->":
+                                        meta.has_cover = True
+                                        if not meta.cover_mime and raw_m:
+                                            meta.cover_mime = _normalize_mime(raw_m)
+                            fh.seek(frame_end)
+                        else:
+                            fh.seek(frame_end)
 
             id3v1 = _read_id3v1(fh, file_size)
             has_id3v1 = id3v1 is not None
@@ -1154,7 +1420,7 @@ def _parse_with_mutagen(
     extract_cover: bool = False,
     stat_res: os.stat_result | None = None,
 ) -> _FastParseResult | None:
-    if not HAS_MUTAGEN or _mutagen is None:
+    if not _ensure_mutagen():
         return None
     try:
         st = stat_res if stat_res is not None else os.stat(path)
@@ -1314,9 +1580,9 @@ def extract_cover_art_from_tags(tags: Gst.TagList | None) -> tuple[bytes, str]:
     image in ``Gst.TAG_IMAGE`` or ``Gst.TAG_PREVIEW_IMAGE``. Uses
     ``Gst.Buffer.extract_dup`` so no mapped GstBuffer references can leak.
     """
-    _ensure_gst_init()
     if tags is None:
         return (b"", "")
+    _ensure_gst_init()
 
     fallback_sample: tuple[Gst.Sample, str] | None = None
 
@@ -1504,7 +1770,7 @@ class MetadataExtractor:
         elif ext in (".ogg", ".oga", ".opus"):
             res = _parse_ogg_internal(path, extract_cover=extract_cover, stat_res=stat_res)
 
-        if res is None and self.use_mutagen and HAS_MUTAGEN:
+        if res is None and self.use_mutagen and _ensure_mutagen():
             res = _parse_with_mutagen(path, extract_cover=extract_cover, stat_res=stat_res)
         return res
 
@@ -1531,12 +1797,13 @@ class MetadataExtractor:
         extract_cover: bool = False,
     ) -> tuple[TrackMetadata | None, tuple[bytes, str]]:
         """Run synchronous ``GstPbutils.Discoverer`` on ``path`` without deprecation warnings."""
-        abs_path = os.path.abspath(os.fspath(path))
+        abs_path = _fast_abspath(path)
         try:
             st = os.stat(abs_path)
         except OSError:
             return (None, (b"", ""))
 
+        _load_gst()
         try:
             uri = path_to_uri(abs_path)
             disc = self._get_sync_discoverer()
@@ -1564,7 +1831,7 @@ class MetadataExtractor:
         Never raises on corrupt or unreadable audio files; returns a minimal
         ``TrackMetadata`` with ``discovered=False`` when extraction fails.
         """
-        abs_path = os.path.abspath(os.fspath(path))
+        abs_path = _fast_abspath(path)
         try:
             st = os.stat(abs_path)
         except OSError:
@@ -1585,7 +1852,7 @@ class MetadataExtractor:
 
     def extract_cover(self, path: str, *, allow_gstreamer: bool = True) -> tuple[bytes, str]:
         """Extract embedded cover art bytes and MIME type (fast binary first, Discoverer fallback)."""
-        abs_path = os.path.abspath(os.fspath(path))
+        abs_path = _fast_abspath(path)
         try:
             st = os.stat(abs_path)
         except OSError:
@@ -1624,17 +1891,20 @@ class MetadataManager:
         cache: MetadataCache | None = None,
         extractor: MetadataExtractor | None = None,
         *,
-        cover_cache_size: int = 64,
+        cover_cache_size: int = 16,
+        cover_cache_max_bytes: int = 8 * 1024 * 1024,
         timeout_ns: int = DEFAULT_DISCOVER_TIMEOUT_NS,
     ) -> None:
         self.cache = cache
         self.extractor = extractor if extractor is not None else MetadataExtractor(timeout_ns=timeout_ns)
         self._cover_cache_size = max(1, int(cover_cache_size))
+        self._cover_cache_max_bytes = max(0, int(cover_cache_max_bytes))
         self._timeout_ns = max(GST_SECOND // 10, int(timeout_ns))
 
         # In-memory LRU keyed by (abs_path, mtime, file_size) -> (cover_bytes, mime)
         self._cover_lock = threading.RLock()
         self._cover_lru: OrderedDict[tuple[str, float, int], tuple[bytes, str]] = OrderedDict()
+        self._cover_lru_bytes: int = 0
 
         # Async discovery worker state (dedicated GLib.MainContext + GstPbutils.Discoverer)
         self._async_lock = threading.RLock()
@@ -1657,7 +1927,7 @@ class MetadataManager:
         allow_gstreamer: bool = True,
     ) -> TrackMetadata:
         """Read-through cached metadata lookup for a single file."""
-        abs_path = os.path.abspath(os.fspath(path))
+        abs_path = _fast_abspath(path)
         try:
             st = os.stat(abs_path)
         except OSError:
@@ -1690,7 +1960,7 @@ class MetadataManager:
         for track in tracks:
             if track.meta.discovered:
                 continue
-            abs_path = os.path.abspath(track.path)
+            abs_path = _fast_abspath(track.path)
             try:
                 st = os.stat(abs_path)
             except OSError:
@@ -1732,7 +2002,7 @@ class MetadataManager:
 
         to_store: list[tuple[str, TrackMetadata]] = []
         for tr in pending:
-            abs_path = os.path.abspath(tr.path)
+            abs_path = _fast_abspath(tr.path)
             meta = self.extractor.extract(abs_path, allow_gstreamer=allow_gstreamer)
             tr.meta = meta
             if meta.discovered:
@@ -1758,11 +2028,22 @@ class MetadataManager:
             return val
 
     def _lru_put(self, key: tuple[str, float, int], value: tuple[bytes, str]) -> None:
+        entry_size = len(value[0])
         with self._cover_lock:
+            if entry_size > 0 and self._cover_cache_max_bytes > 0 and entry_size > self._cover_cache_max_bytes:
+                return
+            old = self._cover_lru.pop(key, None)
+            if old is not None:
+                self._cover_lru_bytes -= len(old[0])
             self._cover_lru[key] = value
+            self._cover_lru_bytes += entry_size
             self._cover_lru.move_to_end(key)
-            while len(self._cover_lru) > self._cover_cache_size:
-                self._cover_lru.popitem(last=False)
+            while (
+                len(self._cover_lru) > self._cover_cache_size
+                or (self._cover_cache_max_bytes > 0 and self._cover_lru_bytes > self._cover_cache_max_bytes)
+            ):
+                _k, evicted = self._cover_lru.popitem(last=False)
+                self._cover_lru_bytes -= len(evicted[0])
 
     def get_cover_art(
         self,
@@ -1775,7 +2056,7 @@ class MetadataManager:
         Caches both positive hits and empty sentinels for coverless tracks so
         repeated UI renders never re-probe the filesystem or GStreamer.
         """
-        abs_path = os.path.abspath(os.fspath(track_path))
+        abs_path = _fast_abspath(track_path)
         try:
             st = os.stat(abs_path)
         except OSError:
@@ -1865,43 +2146,45 @@ class MetadataManager:
         if any metadata field on ``track`` changed.
         """
         tag_dict: dict[str, Any]
-        if isinstance(tags, Gst.TagList):
-            tag_dict = {}
-            for key, gst_key in (
-                ("title", Gst.TAG_TITLE),
-                ("artist", Gst.TAG_ARTIST),
-                ("album", Gst.TAG_ALBUM),
-                ("album_artist", Gst.TAG_ALBUM_ARTIST),
-                ("genre", Gst.TAG_GENRE),
-                ("codec", Gst.TAG_AUDIO_CODEC),
-            ):
-                s = _get_tag_str(tags, gst_key)
-                if s:
-                    tag_dict[key] = s
-            if "codec" not in tag_dict:
-                fallback_codec = _get_tag_str(tags, Gst.TAG_CODEC)
-                if fallback_codec:
-                    tag_dict["codec"] = fallback_codec
-            yr = _get_tag_year(tags)
-            if yr:
-                tag_dict["year"] = yr
-            tn = _get_tag_uint(tags, Gst.TAG_TRACK_NUMBER)
-            if tn is not None:
-                tag_dict["track_number"] = tn
-            dn = _get_tag_uint(tags, Gst.TAG_ALBUM_VOLUME_NUMBER)
-            if dn is not None:
-                tag_dict["disc_number"] = dn
-            br = _get_tag_uint(tags, Gst.TAG_BITRATE) or _get_tag_uint(tags, Gst.TAG_NOMINAL_BITRATE)
-            if br is not None:
-                tag_dict["bitrate_bps"] = br
-            cov_bytes, cov_mime = extract_cover_art_from_tags(tags)
-            if cov_bytes:
-                tag_dict["cover_bytes"] = cov_bytes
-                tag_dict["cover_mime"] = cov_mime
-        elif isinstance(tags, Mapping):
+        if isinstance(tags, Mapping):
             tag_dict = dict(tags)
         else:
-            return False
+            _load_gst()
+            if isinstance(tags, Gst.TagList):
+                tag_dict = {}
+                for key, gst_key in (
+                    ("title", Gst.TAG_TITLE),
+                    ("artist", Gst.TAG_ARTIST),
+                    ("album", Gst.TAG_ALBUM),
+                    ("album_artist", Gst.TAG_ALBUM_ARTIST),
+                    ("genre", Gst.TAG_GENRE),
+                    ("codec", Gst.TAG_AUDIO_CODEC),
+                ):
+                    s = _get_tag_str(tags, gst_key)
+                    if s:
+                        tag_dict[key] = s
+                if "codec" not in tag_dict:
+                    fallback_codec = _get_tag_str(tags, Gst.TAG_CODEC)
+                    if fallback_codec:
+                        tag_dict["codec"] = fallback_codec
+                yr = _get_tag_year(tags)
+                if yr:
+                    tag_dict["year"] = yr
+                tn = _get_tag_uint(tags, Gst.TAG_TRACK_NUMBER)
+                if tn is not None:
+                    tag_dict["track_number"] = tn
+                dn = _get_tag_uint(tags, Gst.TAG_ALBUM_VOLUME_NUMBER)
+                if dn is not None:
+                    tag_dict["disc_number"] = dn
+                br = _get_tag_uint(tags, Gst.TAG_BITRATE) or _get_tag_uint(tags, Gst.TAG_NOMINAL_BITRATE)
+                if br is not None:
+                    tag_dict["bitrate_bps"] = br
+                cov_bytes, cov_mime = extract_cover_art_from_tags(tags)
+                if cov_bytes:
+                    tag_dict["cover_bytes"] = cov_bytes
+                    tag_dict["cover_mime"] = cov_mime
+            else:
+                return False
 
         meta = track.meta
         changed = False
@@ -1994,7 +2277,7 @@ class MetadataManager:
                 changed = True
 
         if changed or cover_blob is not None:
-            abs_path = os.path.abspath(track.path)
+            abs_path = _fast_abspath(track.path)
             if meta.mtime == 0.0 and meta.file_size == 0:
                 try:
                     st = os.stat(abs_path)
@@ -2019,6 +2302,7 @@ class MetadataManager:
     @staticmethod
     def _post_to_context(ctx: GLib.MainContext, fn: Callable[[], bool]) -> None:
         """Schedule ``fn`` to run once on ``ctx`` (PyGObject-safe replacement for ``ctx.invoke``)."""
+        _load_gst()
         src = GLib.Idle()
         src.set_callback(fn)
         src.attach(ctx)
@@ -2033,6 +2317,7 @@ class MetadataManager:
             pass
 
     def _ensure_worker_started(self) -> GLib.MainContext:
+        _load_gst()
         with self._async_lock:
             if self._worker_thread is not None and self._worker_thread.is_alive() and not self._stopping:
                 assert self._worker_ctx is not None
@@ -2138,7 +2423,7 @@ class MetadataManager:
 
         for batch, track, _p, _mt, _sz in entries:
             # Copy metadata per Track instance so tracks never alias mutable slots
-            track.meta = TrackMetadata.from_dict(meta.to_dict())
+            track.meta = _copy_metadata(meta)
             self._safe_callback(batch.on_track_updated, track)
             self._decrement_batch(batch)
 
@@ -2191,7 +2476,7 @@ class MetadataManager:
             stat_keys: list[tuple[str, float, int]] = []
             track_infos: list[tuple[Track, str, os.stat_result | None]] = []
             for tr in track_list:
-                abs_path = os.path.abspath(tr.path)
+                abs_path = _fast_abspath(tr.path)
                 try:
                     st: os.stat_result | None = os.stat(abs_path)
                 except OSError:
@@ -2224,7 +2509,7 @@ class MetadataManager:
                     continue
                 hit = cached_map.get(abs_path)
                 if hit is not None:
-                    tr.meta = TrackMetadata.from_dict(hit.to_dict())
+                    tr.meta = _copy_metadata(hit)
                     self._safe_callback(batch.on_track_updated, tr)
                     self._decrement_batch(batch)
                     continue
@@ -2316,6 +2601,7 @@ class MetadataManager:
         self.stop()
         with self._cover_lock:
             self._cover_lru.clear()
+            self._cover_lru_bytes = 0
         if close_cache and self.cache is not None:
             self.cache.close()
 

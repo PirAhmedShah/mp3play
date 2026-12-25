@@ -7,17 +7,18 @@ while adding rich audio DSP, playlist, bookmark, queue, timer, and UI commands.
 
 from __future__ import annotations
 
-import difflib
+from bisect import bisect_left
 import os
 import re
-import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from .models import (
     BUILTIN_EQ_PRESETS,
+    DEFAULT_DOWNLOAD_WORKERS,
     EQ_BAND_LABELS,
+    MAX_DOWNLOAD_WORKERS,
     AudioSettings,
     LoopPoints,
     PlayerMode,
@@ -39,7 +40,6 @@ from .parsers import (
     parse_track_target,
     parse_volume,
 )
-from .themes import THEMES, list_themes
 
 __all__ = [
     "CommandContext",
@@ -48,9 +48,43 @@ __all__ = [
     "create_default_registry",
 ]
 
-_BARE_TIME_RE = re.compile(r"^[\d:.\shms]+$", re.ASCII)
+_BARE_TIME_RE = re.compile(r"^[\d:.\shms]+$", re.ASCII | re.IGNORECASE)
+_HAS_DIGIT_RE = re.compile(r"\d", re.ASCII)
 _TRACK_RANGE_RE = re.compile(r"^(\d+)-(\d+)$", re.ASCII)
 _TIMER_TRACKS_RE = re.compile(r"^(\d+)\s*(?:tracks?|trks?|t)$", re.ASCII)
+
+
+_SPOTIFY_IS_URL_FN: Callable[[str], bool] | None = None
+_THEMES_CACHE: tuple[dict[str, Any], Callable[[], list[str]]] | None = None
+_THEME_COMPLETION_OPTS: tuple[str, ...] | None = None
+
+
+def _is_spotify_url(text: str) -> bool:
+    global _SPOTIFY_IS_URL_FN
+    fn = _SPOTIFY_IS_URL_FN
+    if fn is None:
+        from .spotify import is_spotify_url
+
+        _SPOTIFY_IS_URL_FN = is_spotify_url
+        fn = is_spotify_url
+    return fn(text)
+
+
+def _get_themes() -> tuple[dict[str, Any], Callable[[], list[str]]]:
+    global _THEMES_CACHE
+    cached = _THEMES_CACHE
+    if cached is None:
+        from .themes import THEMES, list_themes
+
+        cached = (THEMES, list_themes)
+        _THEMES_CACHE = cached
+    return cached
+
+
+def _close_matches(word: str, possibilities: Sequence[str], *, n: int = 3, cutoff: float = 0.6) -> list[str]:
+    import difflib
+
+    return difflib.get_close_matches(word, possibilities, n=n, cutoff=cutoff)
 
 _SORT_KEY_ALIASES: dict[str, SortKey] = {
     "name": SortKey.NAME,
@@ -265,6 +299,19 @@ class CommandContext(Protocol):
 
     def set_show_art(self, enabled: bool | None = None) -> None: ...
 
+    # Spotify import
+    def open_spotify(self) -> None: ...
+
+    def spotify_import(self, url: str, mode: str = "prompt") -> None: ...
+
+    def cancel_spotify_import(self) -> None: ...
+
+    def show_spotify_status(self) -> None: ...
+
+    def set_spotify_music_dir(self, path: str | None = None) -> None: ...
+
+    def set_spotify_download_missing(self, enabled: bool | None = None) -> None: ...
+
     # Live search & modal sync hooks
     def update_search(self, query: str) -> list[int]: ...
 
@@ -288,13 +335,14 @@ class CommandSpec:
 
 def _is_bare_seek(text: str) -> bool:
     """Return True if *text* looks like a bare seek shortcut (`+30`, `50%`, `12:30`, `90`)."""
-    if not text or not any(ch.isdigit() for ch in text):
+    if not text or _HAS_DIGIT_RE.search(text) is None:
         return False
-    if text[0] in "+-":
+    first = text[0]
+    if first == "+" or first == "-":
         return True
-    if text.endswith("%"):
+    if text[-1] == "%":
         return True
-    return bool(_BARE_TIME_RE.fullmatch(text.lower()))
+    return _BARE_TIME_RE.fullmatch(text) is not None
 
 
 def _format_balance(val: float) -> str:
@@ -305,6 +353,10 @@ def _format_balance(val: float) -> str:
 
 
 def _safe_shlex_split(arg: str) -> list[str]:
+    if '"' not in arg and "'" not in arg and "\\" not in arg:
+        return arg.split()
+    import shlex
+
     try:
         return shlex.split(arg)
     except ValueError:
@@ -317,19 +369,20 @@ def _parse_track_target_list(arg: str, current_idx: int, total: int) -> list[int
     if not tokens:
         raise ValueError("expected track number(s)")
     indices: list[int] = []
+    append = indices.append
     for tok in tokens:
-        m = _TRACK_RANGE_RE.fullmatch(tok)
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            if total <= 0:
-                raise ValueError("playlist is empty")
-            if not (1 <= a <= total and 1 <= b <= total):
-                raise ValueError(f"track range out of bounds: {tok} (1-{total})")
-            step = 1 if a <= b else -1
-            for n in range(a, b + step, step):
-                indices.append(n - 1)
-        else:
-            indices.append(parse_track_target(tok, current_idx, total))
+        if "-" in tok and tok[0] != "-":
+            m = _TRACK_RANGE_RE.fullmatch(tok)
+            if m:
+                a, b = int(m.group(1)), int(m.group(2))
+                if total <= 0:
+                    raise ValueError("playlist is empty")
+                if not (1 <= a <= total and 1 <= b <= total):
+                    raise ValueError(f"track range out of bounds: {tok} (1-{total})")
+                step = 1 if a <= b else -1
+                indices.extend(range(a - 1, b - 1 + step, step))
+                continue
+        append(parse_track_target(tok, current_idx, total))
     return indices
 
 
@@ -342,6 +395,14 @@ def _complete_prefix(options: Sequence[str], prefix: str) -> list[str]:
             seen.add(opt)
             out.append(opt)
     return out
+
+
+def _complete_prefix_static(options: tuple[str, ...], prefix: str) -> list[str]:
+    """Fast path for pre-lowercased, deduplicated static option tuples."""
+    if not prefix:
+        return list(options)
+    low = prefix.lower()
+    return [opt for opt in options if opt.startswith(low)]
 
 
 def _split_arg_tokens(arg: str) -> tuple[list[str], str, bool]:
@@ -359,31 +420,43 @@ def _complete_path(prefix: str) -> list[str]:
     """Best-effort filesystem path completion for ``add`` and ``export``."""
     if prefix == "~":
         return ["~/"]
-    expanded = os.path.expanduser(prefix)
+    expanded = os.path.expanduser(prefix) if prefix.startswith("~") else prefix
     dirname, base = os.path.split(expanded)
     search_dir = dirname if dirname else "."
     raw_dir = os.path.split(prefix)[0]
+    matched: list[tuple[str, bool]] = []
     try:
-        entries = sorted(os.listdir(search_dir))
+        with os.scandir(search_dir) as it:
+            for entry in it:
+                name = entry.name
+                if base:
+                    if not name.startswith(base):
+                        continue
+                elif name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                matched.append((name, is_dir))
     except OSError:
         return []
+    if not matched:
+        return []
+    matched.sort(key=lambda item: item[0])
+    if len(matched) > 32:
+        del matched[32:]
     matches: list[str] = []
-    for entry in entries:
-        if base and not entry.startswith(base):
-            continue
-        if not base and entry.startswith("."):
-            continue
-        full = os.path.join(search_dir, entry)
-        suffix = "/" if os.path.isdir(full) else ""
-        if raw_dir:
-            joined = os.path.join(raw_dir, entry) + suffix
-        elif prefix.startswith("/"):
-            joined = "/" + entry + suffix
-        else:
-            joined = entry + suffix
-        matches.append(joined)
-        if len(matches) >= 32:
-            break
+    if raw_dir:
+        join = os.path.join
+        for name, is_dir in matched:
+            matches.append(join(raw_dir, name) + ("/" if is_dir else ""))
+    elif prefix.startswith("/"):
+        for name, is_dir in matched:
+            matches.append("/" + name + ("/" if is_dir else ""))
+    else:
+        for name, is_dir in matched:
+            matches.append(name + ("/" if is_dir else ""))
     return matches
 
 
@@ -409,6 +482,34 @@ def _ctx_bookmarks(ctx: Any) -> list[str]:
     return []
 
 
+def _prefix_slice(sorted_keys: tuple[str, ...], low: str) -> list[str]:
+    """Return all keys in *sorted_keys* starting with *low* in O(log N + K)."""
+    n = len(sorted_keys)
+    idx = bisect_left(sorted_keys, low)
+    out: list[str] = []
+    while idx < n:
+        key = sorted_keys[idx]
+        if not key.startswith(low):
+            break
+        out.append(key)
+        idx += 1
+    return out
+
+
+def _split_first_word(body: str) -> tuple[str, str, str] | None:
+    """Split *body* into ``(cmd_word, whitespace_sep, rest)`` if whitespace follows cmd."""
+    n = len(body)
+    i = 0
+    while i < n and not body[i].isspace():
+        i += 1
+    if i >= n:
+        return None
+    j = i
+    while j < n and body[j].isspace():
+        j += 1
+    return body[:i], body[i:j], body[j:]
+
+
 class CommandRegistry:
     """O(1) alias-indexed command registry with dispatch, fuzzy suggestions, and Tab completion."""
 
@@ -416,6 +517,9 @@ class CommandRegistry:
         self._specs: list[CommandSpec] = []
         self._primary: dict[str, CommandSpec] = {}
         self._lookup: dict[str, CommandSpec] = {}
+        self._specs_tuple: tuple[CommandSpec, ...] | None = None
+        self._sorted_primary: tuple[str, ...] | None = None
+        self._sorted_lookup: tuple[str, ...] | None = None
 
     def register(self, spec: CommandSpec) -> None:
         """Register a ``CommandSpec`` and all of its aliases."""
@@ -437,11 +541,32 @@ class CommandRegistry:
             ak = alias.strip().lower()
             if ak:
                 self._lookup[ak] = spec
+        self._specs_tuple = None
+        self._sorted_primary = None
+        self._sorted_lookup = None
+
+    def _get_sorted_primary(self) -> tuple[str, ...]:
+        cached = self._sorted_primary
+        if cached is None:
+            cached = tuple(sorted(self._primary.keys()))
+            self._sorted_primary = cached
+        return cached
+
+    def _get_sorted_lookup(self) -> tuple[str, ...]:
+        cached = self._sorted_lookup
+        if cached is None:
+            cached = tuple(sorted(self._lookup.keys()))
+            self._sorted_lookup = cached
+        return cached
 
     @property
     def commands(self) -> tuple[CommandSpec, ...]:
         """All registered ``CommandSpec`` entries in registration order."""
-        return tuple(self._specs)
+        cached = self._specs_tuple
+        if cached is None:
+            cached = tuple(self._specs)
+            self._specs_tuple = cached
+        return cached
 
     def get(self, name: str) -> CommandSpec | None:
         """Resolve a primary command name or alias in O(1)."""
@@ -449,11 +574,11 @@ class CommandRegistry:
 
     def all_names(self) -> list[str]:
         """Return sorted primary command names."""
-        return sorted(self._primary.keys())
+        return list(self._get_sorted_primary())
 
     def all_triggers(self) -> list[str]:
         """Return sorted primary command names and aliases."""
-        return sorted(self._lookup.keys())
+        return list(self._get_sorted_lookup())
 
     def execute(self, ctx: Any, raw_text: str) -> None:
         """Parse and execute a command string against *ctx*.
@@ -461,11 +586,14 @@ class CommandRegistry:
         Raises ``ValueError`` with actionable usage or fuzzy suggestions on
         invalid syntax or unknown commands.
         """
-        cleaned = raw_text.replace("\t", " ").strip().lstrip(":").strip()
+        cleaned = raw_text.replace("\t", " ") if "\t" in raw_text else raw_text
+        cleaned = cleaned.strip()
+        if cleaned.startswith(":"):
+            cleaned = cleaned.lstrip(":").strip()
         if not cleaned:
             return
 
-        if cleaned.startswith("/"):
+        if cleaned[0] == "/":
             query = cleaned[1:].strip()
             if not query:
                 raise ValueError("usage: /text")
@@ -490,20 +618,24 @@ class CommandRegistry:
             return
 
         # Bare seek shorthand (+30, -15, 50%, 12:30, 1h2m3s, 90)
-        collapsed = " ".join(cleaned.split())
+        collapsed = " ".join(cleaned.split()) if " " in cleaned else cleaned
         if _is_bare_seek(collapsed):
             target_ns = parse_seek(collapsed, ctx.position_ns, ctx.duration_ns)
             ctx.seek_abs(target_ns)
             return
 
+        # Bare Spotify URL/URI paste (e.g. https://open.spotify.com/... or spotify:...)
+        bare_link = cleaned.strip("\"'")
+        if bare_link.lower().startswith(("http://", "https://", "spotify:")) and _is_spotify_url(
+            bare_link
+        ):
+            ctx.spotify_import(bare_link, mode="prompt")
+            return
+
         # Fuzzy suggestion for typos
-        suggestions = difflib.get_close_matches(
-            name, list(self._primary.keys()), n=3, cutoff=0.6
-        )
+        suggestions = _close_matches(name, self._get_sorted_primary(), n=3, cutoff=0.6)
         if not suggestions:
-            suggestions = difflib.get_close_matches(
-                name, list(self._lookup.keys()), n=3, cutoff=0.6
-            )
+            suggestions = _close_matches(name, self._get_sorted_lookup(), n=3, cutoff=0.6)
         if suggestions:
             raise ValueError(
                 f"unknown command: {name[:24]} — Did you mean: {', '.join(suggestions)}?"
@@ -519,25 +651,26 @@ class CommandRegistry:
 
         # Preserve optional leading ':'
         lead_idx = 0
-        while lead_idx < len(buffer) and buffer[lead_idx] in (" ", "\t", ":"):
+        n = len(buffer)
+        while lead_idx < n and buffer[lead_idx] in (" ", "\t", ":"):
             lead_idx += 1
         lead = buffer[:lead_idx]
         body = buffer[lead_idx:]
 
-        if not body or body.startswith("/"):
+        if not body or body[0] == "/":
             return buffer, "", [], True
 
         # Determine if still completing the first word (command name)
-        m = re.match(r"^(\S+)(\s+)(.*)$", body)
-        if m is None:
+        split = _split_first_word(body)
+        if split is None:
             low = body.lower()
-            primary_matches = sorted(k for k in self._primary if k.startswith(low))
+            primary_matches = _prefix_slice(self._get_sorted_primary(), low)
             if primary_matches:
                 return lead, body, primary_matches, True
-            alias_matches = sorted(k for k in self._lookup if k.startswith(low))
+            alias_matches = _prefix_slice(self._get_sorted_lookup(), low)
             return lead, body, alias_matches, True
 
-        cmd_word, sep, arg_text = m.group(1), m.group(2), m.group(3)
+        cmd_word, sep, arg_text = split
         spec = self._lookup.get(cmd_word.lower())
         if spec is None or spec.completer is None:
             return buffer, "", [], False
@@ -579,12 +712,41 @@ class CommandRegistry:
 
     def inline_hint(self, ctx: Any, buffer: str) -> str:
         """Return subtle ghost-text suffix completing *buffer*, or ``""``."""
-        if not buffer or buffer.lstrip(":").startswith("/"):
+        if not buffer:
             return ""
-        _, cur_tok, matches, _ = self._completion_candidates(ctx, buffer)
+        lead_idx = 0
+        n = len(buffer)
+        while lead_idx < n and buffer[lead_idx] in (" ", "\t", ":"):
+            lead_idx += 1
+        if lead_idx >= n or buffer[lead_idx] == "/":
+            return ""
+        body = buffer[lead_idx:]
+        # Fast O(log N) path for command-name position (zero list allocation)
+        split = _split_first_word(body)
+        if split is None:
+            low = body.lower()
+            prim = self._get_sorted_primary()
+            idx = bisect_left(prim, low)
+            if idx < len(prim) and prim[idx].startswith(low):
+                return prim[idx][len(body) :]
+            lkp = self._get_sorted_lookup()
+            idx = bisect_left(lkp, low)
+            if idx < len(lkp) and lkp[idx].startswith(low):
+                return lkp[idx][len(body) :]
+            return ""
+
+        cmd_word, _sep, arg_text = split
+        spec = self._lookup.get(cmd_word.lower())
+        if spec is None or spec.completer is None:
+            return ""
+        matches = spec.completer(ctx, arg_text)
         if not matches:
             return ""
         best = matches[0]
+        if not arg_text or arg_text[-1].isspace():
+            return best
+        last_ws = max(arg_text.rfind(" "), arg_text.rfind("\t"))
+        cur_tok = arg_text if last_ws == -1 else arg_text[last_ws + 1 :]
         if not cur_tok:
             return best
         if best.lower().startswith(cur_tok.lower()):
@@ -740,12 +902,15 @@ def _cmd_eq(ctx: Any, arg: str) -> None:
 
     if len(toks) == 1:
         presets = _ctx_eq_presets(ctx)
+        if sub in presets:
+            ctx.set_eq_preset(sub)
+            return
         preset_map = {p.lower(): p for p in presets}
         matched = preset_map.get(sub)
         if matched is not None:
             ctx.set_eq_preset(matched)
             return
-        close = difflib.get_close_matches(sub, list(preset_map.keys()), n=3, cutoff=0.5)
+        close = _close_matches(sub, list(preset_map.keys()), n=3, cutoff=0.5)
         if close:
             raise ValueError(
                 f"unknown EQ preset: {toks[0]} — Did you mean: {', '.join(preset_map[c] for c in close)}?"
@@ -907,7 +1072,7 @@ def _cmd_sort(ctx: Any, arg: str) -> None:
     key_raw = toks[0].lower()
     sort_key = _SORT_KEY_ALIASES.get(key_raw)
     if sort_key is None:
-        close = difflib.get_close_matches(key_raw, list(_SORT_COMPLETIONS), n=3, cutoff=0.5)
+        close = _close_matches(key_raw, _SORT_COMPLETIONS, n=3, cutoff=0.5)
         hint = f" — Did you mean: {', '.join(close)}?" if close else ""
         raise ValueError(f"unknown sort key: {toks[0]}{hint}")
 
@@ -936,7 +1101,7 @@ def _cmd_filter(ctx: Any, arg: str) -> None:
 
 def _cmd_add(ctx: Any, arg: str) -> None:
     if not arg:
-        raise ValueError("usage: add [-r] <path> [...]")
+        raise ValueError("usage: add [-r] <path|spotify-url> [...]")
     toks = _safe_shlex_split(arg)
     recursive = False
     paths: list[str] = []
@@ -946,8 +1111,180 @@ def _cmd_add(ctx: Any, arg: str) -> None:
         else:
             paths.append(tok)
     if not paths:
-        raise ValueError("usage: add [-r] <path> [...]")
+        raise ValueError("usage: add [-r] <path|spotify-url> [...]")
     ctx.add_paths(paths, recursive=recursive)
+
+
+def _cmd_spotify(ctx: Any, arg: str) -> None:
+    cleaned = arg.strip()
+    if not cleaned:
+        ctx.open_spotify()
+        return
+
+    parts = cleaned.split(None, 1)
+    sub = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if sub in ("status", "info", "show") and not rest:
+        ctx.show_spotify_status()
+        return
+
+    if sub in ("cancel", "stop", "abort") and not rest:
+        ctx.cancel_spotify_import()
+        return
+
+    if sub in ("retry", "retry-failed"):
+        retry_fn = getattr(ctx, "retry_spotify_failed", None)
+        if not callable(retry_fn):
+            raise ValueError("Spotify retry is not supported in this context")
+        low = rest.lower()
+        if not low or low == "all":
+            retry_fn(only_retryable=False)
+            return
+        if low in ("retryable", "transient"):
+            retry_fn(only_retryable=True)
+            return
+        raise ValueError("usage: spotify retry [all|retryable]")
+
+    if sub in ("failed", "failures", "errors") and not rest:
+        show_fn = getattr(ctx, "show_spotify_failures", None)
+        if callable(show_fn):
+            show_fn()
+            return
+        ctx.show_spotify_status()
+        return
+
+    if sub in ("dir", "music-dir", "library", "path"):
+        if not rest:
+            ctx.set_spotify_music_dir(None)
+            return
+        toks = _safe_shlex_split(rest)
+        target = toks[0] if len(toks) == 1 else rest
+        ctx.set_spotify_music_dir(target)
+        return
+
+    if sub in ("download", "dl"):
+        low = rest.lower()
+        if not low or low == "toggle":
+            ctx.set_spotify_download_missing(None)
+        else:
+            ctx.set_spotify_download_missing(parse_bool(low))
+        return
+
+    if sub in ("workers", "jobs", "concurrency"):
+        setter = getattr(ctx, "set_spotify_workers", None)
+        if not rest:
+            if callable(setter):
+                setter(None)
+            else:
+                cur = getattr(ctx, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
+                ctx.say(
+                    f"Spotify download workers: {cur} (1-{MAX_DOWNLOAD_WORKERS})",
+                    "info",
+                )
+            return
+        toks = rest.split()
+        if len(toks) != 1:
+            raise ValueError(f"usage: spotify workers [1-{MAX_DOWNLOAD_WORKERS}]")
+        try:
+            count = int(toks[0])
+        except ValueError as exc:
+            raise ValueError(
+                f"expected integer worker count 1-{MAX_DOWNLOAD_WORKERS}, got {toks[0]}"
+            ) from exc
+        if count < 1:
+            raise ValueError(
+                f"download workers must be at least 1 (1-{MAX_DOWNLOAD_WORKERS})"
+            )
+        clamped = min(MAX_DOWNLOAD_WORKERS, count)
+        if callable(setter):
+            setter(clamped)
+        else:
+            if hasattr(ctx, "download_workers"):
+                setattr(ctx, "download_workers", clamped)
+            ctx.say(f"Spotify download workers: {clamped}", "ok")
+        return
+
+    if sub in ("add", "append", "a"):
+        if not rest:
+            phase = getattr(ctx, "spotify_import_phase", "")
+            phase_val = phase() if callable(phase) else str(phase or "")
+            apply_fn = getattr(ctx, "apply_spotify_import", None)
+            if phase_val == "choice" and callable(apply_fn):
+                apply_fn("add")
+                return
+            raise ValueError("usage: spotify add <spotify-url>")
+        link = rest.strip("\"'")
+        if not _is_spotify_url(link):
+            raise ValueError("not a valid Spotify track, album, or playlist link")
+        ctx.spotify_import(link, mode="add")
+        return
+
+    if sub in ("replace", "play", "load", "r"):
+        if not rest:
+            phase = getattr(ctx, "spotify_import_phase", "")
+            phase_val = phase() if callable(phase) else str(phase or "")
+            apply_fn = getattr(ctx, "apply_spotify_import", None)
+            if phase_val == "choice" and callable(apply_fn):
+                apply_fn("replace")
+                return
+            raise ValueError("usage: spotify replace <spotify-url>")
+        link = rest.strip("\"'")
+        if not _is_spotify_url(link):
+            raise ValueError("not a valid Spotify track, album, or playlist link")
+        ctx.spotify_import(link, mode="replace")
+        return
+
+    link = cleaned.strip("\"'")
+    if _is_spotify_url(link):
+        ctx.spotify_import(link, mode="prompt")
+        return
+
+    raise ValueError(
+        f"usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | workers [1-{MAX_DOWNLOAD_WORKERS}] | status | cancel]"
+    )
+
+
+def _cmd_workers(ctx: Any, arg: str) -> None:
+    rest = arg.strip()
+    setter = getattr(ctx, "set_spotify_workers", None)
+    if not rest:
+        if callable(setter):
+            setter(None)
+        else:
+            cur = getattr(ctx, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
+            ctx.say(
+                f"Spotify download workers: {cur} (1-{MAX_DOWNLOAD_WORKERS})",
+                "info",
+            )
+        return
+    toks = rest.split()
+    if len(toks) != 1:
+        raise ValueError(f"usage: workers [1-{MAX_DOWNLOAD_WORKERS}]")
+    try:
+        count = int(toks[0])
+    except ValueError as exc:
+        raise ValueError(
+            f"expected integer worker count 1-{MAX_DOWNLOAD_WORKERS}, got {toks[0]}"
+        ) from exc
+    if count < 1:
+        raise ValueError(
+            f"download workers must be at least 1 (1-{MAX_DOWNLOAD_WORKERS})"
+        )
+    clamped = min(MAX_DOWNLOAD_WORKERS, count)
+    if callable(setter):
+        setter(clamped)
+    else:
+        if hasattr(ctx, "download_workers"):
+            setattr(ctx, "download_workers", clamped)
+        ctx.say(f"Spotify download workers: {clamped}", "ok")
+
+
+def _complete_workers(_ctx: Any, arg: str) -> list[str]:
+    done, cur, _ = _split_arg_tokens(arg)
+    if not done:
+        return _complete_prefix_static(("1", "2", "4", "8", "12", "16", "24", "32"), cur)
+    return []
 
 
 def _cmd_remove(ctx: Any, arg: str) -> None:
@@ -1014,23 +1351,25 @@ def _cmd_timer(ctx: Any, arg: str) -> None:
 
 
 def _cmd_theme(ctx: Any, arg: str) -> None:
+    themes, list_themes_fn = _get_themes()
     if not arg:
-        ctx.say(f"theme: {ctx.theme_name}  ({', '.join(list_themes())})", "info")
+        ctx.say(f"theme: {ctx.theme_name}  ({', '.join(list_themes_fn())})", "info")
         return
     low = arg.strip().lower()
     if low in ("list", "ls"):
-        ctx.say("themes: " + ", ".join(list_themes()), "info")
+        ctx.say("themes: " + ", ".join(list_themes_fn()), "info")
         return
     if low in ("next", "cycle"):
         ctx.next_theme()
         return
     key = low.replace("_", "-").replace(" ", "-")
-    if key in THEMES:
+    if key in themes:
         ctx.set_theme(key)
         return
-    close = difflib.get_close_matches(key, list_themes(), n=3, cutoff=0.45)
+    names = list_themes_fn()
+    close = _close_matches(key, names, n=3, cutoff=0.45)
     hint = f" — Did you mean: {', '.join(close)}?" if close else ""
-    raise ValueError(f"unknown theme: {arg}{hint} (available: {', '.join(list_themes())})")
+    raise ValueError(f"unknown theme: {arg}{hint} (available: {', '.join(names)})")
 
 
 def _cmd_view(ctx: Any, arg: str) -> None:
@@ -1084,49 +1423,82 @@ def _cmd_clear(ctx: Any, _arg: str) -> None:
 # Completers
 # ---------------------------------------------------------------------------
 
+_ON_OFF_OPTS: tuple[str, ...] = ("on", "off", "toggle")
+_REPEAT_OPTS: tuple[str, ...] = ("off", "all", "one", "toggle")
+_VOLUME_OPTS: tuple[str, ...] = ("25%", "50%", "75%", "100%", "150%", "mute", "unmute", "max", "reset")
+_SPEED_OPTS: tuple[str, ...] = ("0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "normal")
+_BALANCE_OPTS: tuple[str, ...] = ("left", "center", "right")
+_EQ_SUB_OPTS: tuple[str, ...] = ("presets", "on", "off", "toggle", "reset", "set", "show")
+_EQ_BAND_OPTS: tuple[str, ...] = tuple(str(i) for i in range(len(EQ_BAND_LABELS))) + tuple(EQ_BAND_LABELS)
+_AB_OPTS: tuple[str, ...] = ("a", "b", "clear")
+_QUEUE_OPTS: tuple[str, ...] = ("add", "list", "clear", "rm")
+_BM_SUB_OPTS: tuple[str, ...] = ("list", "load", "del", "save")
+_FAV_OPTS: tuple[str, ...] = ("list", "filter")
+_SORT_DIR_OPTS: tuple[str, ...] = ("asc", "desc")
+_FILTER_OPTS: tuple[str, ...] = ("clear",)
+_TIMER_OPTS: tuple[str, ...] = ("15m", "30m", "45m", "1h", "1t", "3t", "off", "status")
+_TIMER_ACTION_OPTS: tuple[str, ...] = ("pause", "quit")
+_VIEW_OPTS: tuple[str, ...] = ("compact", "dashboard", "toggle")
+_VIZ_OPTS: tuple[str, ...] = ("bars", "mirror", "peaks", "wave", "off", "next")
+_TRACK_OPTS: tuple[str, ...] = ("first", "last")
+_SPOTIFY_SUB_OPTS: tuple[str, ...] = (
+    "add",
+    "replace",
+    "dir",
+    "download",
+    "workers",
+    "retry",
+    "failed",
+    "status",
+    "cancel",
+)
+_SPOTIFY_RETRY_OPTS: tuple[str, ...] = ("all", "retryable")
+_WORKER_OPTS: tuple[str, ...] = ("1", "2", "4", "8", "12", "16", "24", "32")
+
+
 def _complete_on_off(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("on", "off", "toggle"), cur)
+    return _complete_prefix_static(_ON_OFF_OPTS, cur)
 
 
 def _complete_repeat(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("off", "all", "one", "toggle"), cur)
+    return _complete_prefix_static(_REPEAT_OPTS, cur)
 
 
 def _complete_volume(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("25%", "50%", "75%", "100%", "150%", "mute", "unmute", "max", "reset"), cur)
+    return _complete_prefix_static(_VOLUME_OPTS, cur)
 
 
 def _complete_speed(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "normal"), cur)
+    return _complete_prefix_static(_SPEED_OPTS, cur)
 
 
 def _complete_balance(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("left", "center", "right"), cur)
+    return _complete_prefix_static(_BALANCE_OPTS, cur)
 
 
 def _complete_eq(ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if not done:
-        opts = list(_ctx_eq_presets(ctx)) + ["presets", "on", "off", "toggle", "reset", "set", "show"]
+        opts = list(_ctx_eq_presets(ctx))
+        opts.extend(_EQ_SUB_OPTS)
         return _complete_prefix(opts, cur)
     if len(done) == 1 and done[0].lower() in ("set", "band"):
-        band_opts = [str(i) for i in range(len(EQ_BAND_LABELS))] + list(EQ_BAND_LABELS)
-        return _complete_prefix(band_opts, cur)
+        return _complete_prefix(_EQ_BAND_OPTS, cur)
     return []
 
 
@@ -1134,20 +1506,20 @@ def _complete_ab(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("a", "b", "clear"), cur)
+    return _complete_prefix_static(_AB_OPTS, cur)
 
 
 def _complete_queue(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("add", "list", "clear", "rm"), cur)
+    return _complete_prefix_static(_QUEUE_OPTS, cur)
 
 
 def _complete_bookmark(ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if not done:
-        return _complete_prefix(("list", "load", "del", "save"), cur)
+        return _complete_prefix_static(_BM_SUB_OPTS, cur)
     if len(done) == 1 and done[0].lower() in ("load", "goto", "jump", "del", "rm", "delete", "remove"):
         return _complete_prefix(_ctx_bookmarks(ctx), cur)
     return []
@@ -1157,15 +1529,15 @@ def _complete_fav(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("list", "filter"), cur)
+    return _complete_prefix_static(_FAV_OPTS, cur)
 
 
 def _complete_sort(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if not done:
-        return _complete_prefix(_SORT_COMPLETIONS, cur)
+        return _complete_prefix_static(_SORT_COMPLETIONS, cur)
     if len(done) == 1:
-        return _complete_prefix(("asc", "desc"), cur)
+        return _complete_prefix_static(_SORT_DIR_OPTS, cur)
     return []
 
 
@@ -1173,44 +1545,50 @@ def _complete_filter(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("clear",), cur)
+    return _complete_prefix_static(_FILTER_OPTS, cur)
 
 
 def _complete_timer(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if not done:
-        return _complete_prefix(("15m", "30m", "45m", "1h", "1t", "3t", "off", "status"), cur)
+        return _complete_prefix_static(_TIMER_OPTS, cur)
     if len(done) == 1:
-        return _complete_prefix(("pause", "quit"), cur)
+        return _complete_prefix_static(_TIMER_ACTION_OPTS, cur)
     return []
 
 
 def _complete_theme(_ctx: Any, arg: str) -> list[str]:
+    global _THEME_COMPLETION_OPTS
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(list_themes() + ["next", "list"], cur)
+    opts = _THEME_COMPLETION_OPTS
+    if opts is None:
+        _, list_themes_fn = _get_themes()
+        opts = tuple(list_themes_fn()) + ("next", "list")
+        _THEME_COMPLETION_OPTS = opts
+    return _complete_prefix_static(opts, cur)
 
 
 def _complete_view(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("compact", "dashboard", "toggle"), cur)
+    return _complete_prefix_static(_VIEW_OPTS, cur)
 
 
 def _complete_viz(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("bars", "mirror", "peaks", "wave", "off", "next"), cur)
+    return _complete_prefix_static(_VIZ_OPTS, cur)
 
 
 def _complete_track(_ctx: Any, arg: str) -> list[str]:
     done, cur, _ = _split_arg_tokens(arg)
     if done:
         return []
-    return _complete_prefix(("first", "last"), cur)
+    return _complete_prefix_static(_TRACK_OPTS, cur)
 
 
 def _complete_add_or_export(_ctx: Any, arg: str) -> list[str]:
@@ -1218,9 +1596,43 @@ def _complete_add_or_export(_ctx: Any, arg: str) -> list[str]:
     return _complete_path(cur)
 
 
-def create_default_registry() -> CommandRegistry:
-    """Create a ``CommandRegistry`` populated with all built-in mp3play commands."""
-    reg = CommandRegistry()
+def _complete_spotify(_ctx: Any, arg: str) -> list[str]:
+    done, cur, _ = _split_arg_tokens(arg)
+    if not done:
+        return _complete_prefix_static(_SPOTIFY_SUB_OPTS, cur)
+    sub = done[0].lower()
+    if len(done) == 1:
+        if sub in ("dir", "music-dir", "library", "path"):
+            return _complete_path(cur)
+        if sub in ("download", "dl"):
+            return _complete_prefix_static(_ON_OFF_OPTS, cur)
+        if sub in ("workers", "jobs", "concurrency"):
+            return _complete_prefix_static(_WORKER_OPTS, cur)
+        if sub in ("retry", "retry-failed"):
+            return _complete_prefix_static(_SPOTIFY_RETRY_OPTS, cur)
+    return []
+
+
+_DEFAULT_SPECS: tuple[CommandSpec, ...] | None = None
+_DEFAULT_TEMPLATE: tuple[
+    tuple[CommandSpec, ...],
+    dict[str, CommandSpec],
+    dict[str, CommandSpec],
+    tuple[str, ...],
+    tuple[str, ...],
+] | None = None
+
+
+def _build_default_template() -> tuple[
+    tuple[CommandSpec, ...],
+    dict[str, CommandSpec],
+    dict[str, CommandSpec],
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    global _DEFAULT_SPECS, _DEFAULT_TEMPLATE
+    if _DEFAULT_TEMPLATE is not None:
+        return _DEFAULT_TEMPLATE
 
     specs: tuple[CommandSpec, ...] = (
         # ---- Playback ----
@@ -1430,10 +1842,28 @@ def create_default_registry() -> CommandRegistry:
             name="add",
             aliases=(),
             category="Playlist & Queue",
-            usage="add [-r] <path...>",
-            summary="Add audio file(s), folder, or playlist live",
+            usage="add [-r] <path|spotify-url...>",
+            summary="Add audio file(s), folder, playlist, or Spotify link",
             handler=_cmd_add,
             completer=_complete_add_or_export,
+        ),
+        CommandSpec(
+            name="spotify",
+            aliases=("sp", "spot"),
+            category="Playlist & Queue",
+            usage="spotify [url|add|replace|dir|download|workers|status|cancel]",
+            summary="Import Spotify track/album/playlist or configure downloader",
+            handler=_cmd_spotify,
+            completer=_complete_spotify,
+        ),
+        CommandSpec(
+            name="workers",
+            aliases=("jobs",),
+            category="Playlist & Queue",
+            usage=f"workers [1-{MAX_DOWNLOAD_WORKERS}]",
+            summary="Show or set parallel download worker count",
+            handler=_cmd_workers,
+            completer=_complete_workers,
         ),
         CommandSpec(
             name="remove",
@@ -1586,6 +2016,28 @@ def create_default_registry() -> CommandRegistry:
         ),
     )
 
+    reg = CommandRegistry()
     for spec in specs:
         reg.register(spec)
+    _DEFAULT_SPECS = specs
+    _DEFAULT_TEMPLATE = (
+        specs,
+        reg._primary,
+        reg._lookup,
+        reg._get_sorted_primary(),
+        reg._get_sorted_lookup(),
+    )
+    return _DEFAULT_TEMPLATE
+
+
+def create_default_registry() -> CommandRegistry:
+    """Create a ``CommandRegistry`` populated with all built-in mp3play commands."""
+    specs, primary, lookup, sorted_primary, sorted_lookup = _build_default_template()
+    reg = CommandRegistry()
+    reg._specs = list(specs)
+    reg._primary = primary.copy()
+    reg._lookup = lookup.copy()
+    reg._specs_tuple = specs
+    reg._sorted_primary = sorted_primary
+    reg._sorted_lookup = sorted_lookup
     return reg

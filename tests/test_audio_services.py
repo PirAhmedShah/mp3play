@@ -273,7 +273,14 @@ class TestAudioEngine(unittest.TestCase):
             target = 2_000_000_000  # 2.0s in a 4.0s file
             actual = eng.seek(target)
             self.assertEqual(actual, target)
-            self.assertTrue(_run_loop_until(lambda: eng.position_ns() >= 1_850_000_000))
+            # Must hold target immediately (never flicker to 0 during flush)
+            self.assertEqual(eng.position_ns(), target)
+            self.assertTrue(
+                _run_loop_until(
+                    lambda: eng.position_ns() >= 1_850_000_000 and eng._pending_seek_pos_ns is None,
+                    timeout_ms=500,
+                )
+            )
 
             # Seeking past end clamps to dur - 1s
             far = eng.seek(99_000_000_000)
@@ -281,6 +288,57 @@ class TestAudioEngine(unittest.TestCase):
             assert dur is not None
             self.assertEqual(far, max(0, dur - Gst.SECOND))
             self.assertEqual(seeked_targets, [target, far])
+
+    def test_seek_no_flicker_to_zero_and_rapid_relative_seeks(self) -> None:
+        with AudioEngine(audio_sink="fakesink") as eng:
+            eng.load_and_play(str(self._track_long))
+            self.assertTrue(_run_loop_until(lambda: eng.position_ns() > 120_000_000))
+
+            # Rapid consecutive relative seeks (simulating repeated '.' / ',' presses)
+            # must never drop to 0 during the GStreamer FLUSH window and must accumulate.
+            pos1 = eng.seek(eng.position_ns() + 600_000_000)
+            self.assertGreaterEqual(eng.position_ns(), 600_000_000)
+
+            pos2 = eng.seek(eng.position_ns() + 600_000_000)
+            self.assertGreaterEqual(pos2, pos1 + 500_000_000)
+            self.assertEqual(eng.position_ns(), pos2)
+
+            pos3 = eng.seek(max(0, eng.position_ns() - 400_000_000))
+            self.assertEqual(eng.position_ns(), pos3)
+
+            # Even while pumping ticks during flush/preroll, position never flickers to 0
+            samples: list[int] = []
+
+            def _sample_until_settled() -> bool:
+                samples.append(eng.position_ns())
+                return eng._pending_seek_pos_ns is None and len(samples) >= 3
+
+            self.assertTrue(_run_loop_until(_sample_until_settled, timeout_ms=3000, poll_ms=10))
+            self.assertTrue(all(s >= 500_000_000 for s in samples), f"unexpected dip in {samples}")
+
+            # Speed change also performs a flushing seek and must not flicker to 0
+            before_speed = eng.position_ns()
+            eng.set_speed(1.25)
+            self.assertGreaterEqual(eng.position_ns(), before_speed - 100_000_000)
+
+            # Transient query_position failure or 0 while pending never flickers to 0
+            eng._mark_seek_pending(1_500_000_000)
+            with mock.patch.object(eng._playbin, "query_position", return_value=(False, -1)):
+                self.assertEqual(eng.position_ns(), 1_500_000_000)
+            with mock.patch.object(eng._playbin, "query_position", return_value=(True, 0)):
+                self.assertEqual(eng.position_ns(), 1_500_000_000)
+
+            # Once ASYNC_DONE arrives and query_position reports near target, hand off cleanly
+            eng._pending_seek_async_done = True
+            with mock.patch.object(
+                eng._playbin, "query_position", return_value=(True, 1_520_000_000)
+            ):
+                self.assertEqual(eng.position_ns(), 1_520_000_000)
+            self.assertIsNone(eng._pending_seek_pos_ns)
+
+            # Transient query_position failure during steady playback holds last known pos
+            with mock.patch.object(eng._playbin, "query_position", return_value=(False, -1)):
+                self.assertEqual(eng.position_ns(), 1_520_000_000)
 
     def test_volume_mute_memory_and_smooth_fade(self) -> None:
         with AudioEngine(audio_sink="fakesink") as eng:

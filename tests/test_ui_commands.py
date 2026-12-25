@@ -389,6 +389,25 @@ class MockCommandContext:
         self._rec("set_show_art", enabled)
         self._show_art = (not self._show_art) if enabled is None else enabled
 
+    # Spotify import
+    def open_spotify(self) -> None:
+        self._rec("open_spotify")
+
+    def spotify_import(self, url: str, mode: str = "prompt") -> None:
+        self._rec("spotify_import", url, mode=mode)
+
+    def cancel_spotify_import(self) -> None:
+        self._rec("cancel_spotify_import")
+
+    def show_spotify_status(self) -> None:
+        self._rec("show_spotify_status")
+
+    def set_spotify_music_dir(self, path: str | None = None) -> None:
+        self._rec("set_spotify_music_dir", path)
+
+    def set_spotify_download_missing(self, enabled: bool | None = None) -> None:
+        self._rec("set_spotify_download_missing", enabled)
+
     # Live search & modal hooks
     def update_search(self, query: str) -> list[int]:
         self._rec("update_search", query)
@@ -835,6 +854,111 @@ class TestTerminalRenderer(unittest.TestCase):
             bar = r_tc._render_progress_bar(bad_frac, 12)
             self.assertEqual(cell_width(bar), 12)
 
+    def test_spotify_modal_rendering_all_phases_and_help_docs(self) -> None:
+        """Spotify modal renders live validation, progress, scrollable preview, and help/MENU hints."""
+        preview = (
+            ("existing", "Artist One - Existing Song", ""),
+            ("downloaded", "Artist Two - Fresh Track", ""),
+            ("missing", "Artist Three - Local Missing", "not in library"),
+            ("failed", "夜に駆ける 🎵 - 日本語トラック", "検索に失敗しました"),
+        )
+        for cap in (ColorCapability.TRUECOLOR, ColorCapability.NONE):
+            r = TerminalRenderer(stream=io.StringIO(), capability=cap, is_tty=True)
+            cases = [
+                self._make_snapshot(
+                    mode=PlayerMode.SPOTIFY,
+                    spotify_phase="input",
+                    input_buffer="https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy",
+                    cursor_pos=54,
+                    spotify_music_dir="~/Music",
+                    spotify_format="mp3 320k",
+                ),
+                self._make_snapshot(
+                    mode=PlayerMode.SPOTIFY,
+                    spotify_phase="input",
+                    input_buffer="not-a-spotify-link",
+                    cursor_pos=18,
+                    spotify_music_dir="~/Music",
+                    spotify_format="local-only",
+                ),
+                self._make_snapshot(
+                    mode=PlayerMode.SPOTIFY,
+                    spotify_phase="input",
+                    spotify_error="Spotify import failed: network error",
+                    spotify_preview=preview[2:],
+                    spotify_cursor=0,
+                    spotify_music_dir="~/Music",
+                    spotify_format="mp3 320k",
+                ),
+                self._make_snapshot(
+                    mode=PlayerMode.SPOTIFY,
+                    spotify_phase="working",
+                    spotify_progress="[2/4] Artist Two - Fresh Track",
+                    spotify_music_dir="~/Music",
+                    spotify_format="flac",
+                ),
+                self._make_snapshot(
+                    mode=PlayerMode.SPOTIFY,
+                    spotify_phase="choice",
+                    spotify_summary="2 track(s) ready (1 downloaded, 1 existing, 1 missing, 1 failed)",
+                    spotify_preview=preview,
+                    spotify_cursor=1,
+                    spotify_music_dir="~/Music",
+                    spotify_format="mp3 320k",
+                ),
+            ]
+            for snap in cases:
+                for cols, rows in ((1, 1), (8, 4), (40, 12), (80, 24), (120, 32)):
+                    d_lines = r.render_dashboard_lines(snap, cols, rows)
+                    self.assertEqual(len(d_lines), rows)
+                    for ln in d_lines:
+                        self.assertLessEqual(cell_width(ln), cols)
+                        if cap == ColorCapability.NONE:
+                            self.assertNotIn("\x1b", ln)
+                    c_lines = r.render_compact_lines(snap, cols, rows)
+                    for ln in c_lines:
+                        self.assertLessEqual(cell_width(ln), cols)
+                        if cap == ColorCapability.NONE:
+                            self.assertNotIn("\x1b", ln)
+
+            # Live validation badge in input phase
+            valid_dash = strip_ansi("\n".join(r.render_dashboard_lines(cases[0], 90, 24)))
+            self.assertIn("Valid Spotify album", valid_dash)
+            self.assertIn("mp3 320k", valid_dash)
+
+            # Working phase progress
+            working_dash = strip_ansi("\n".join(r.render_dashboard_lines(cases[3], 90, 24)))
+            self.assertIn("[2/4] Artist Two - Fresh Track", working_dash)
+
+            # Choice phase summary + status badges
+            choice_dash = strip_ansi("\n".join(r.render_dashboard_lines(cases[4], 100, 28)))
+            self.assertIn("2 track(s) ready", choice_dash)
+            self.assertIn("[LOCAL]", choice_dash)
+            self.assertIn("[NEW]", choice_dash)
+            self.assertIn("[MISS]", choice_dash)
+            self.assertIn("[FAIL]", choice_dash)
+
+            # MENU hints and Help views include Spotify
+            menu_dash = strip_ansi(
+                "\n".join(r.render_dashboard_lines(self._make_snapshot(mode=PlayerMode.MENU), 120, 24))
+            )
+            self.assertIn("S:spotify", menu_dash)
+            menu_compact = strip_ansi(
+                "\n".join(
+                    r.render_compact_lines(
+                        self._make_snapshot(mode=PlayerMode.MENU, message=StatusMessage()), 120, 10
+                    )
+                )
+            )
+            self.assertIn("S:spotify", menu_compact)
+            help_dash = strip_ansi(
+                "\n".join(r.render_dashboard_lines(self._make_snapshot(mode=PlayerMode.HELP), 120, 32))
+            )
+            self.assertIn("spotify", help_dash)
+            help_block = strip_ansi(r.render_help_block(self.registry.commands))
+            self.assertIn("spotify", help_block)
+            self.assertIn("Spotify", help_block)
+
 
 # ===========================================================================
 # 2. CommandRegistry Tests
@@ -1257,7 +1381,13 @@ class TestCommandRegistry(unittest.TestCase):
         # Ambiguous prefix returns all matches and extends to LCP
         completed_s, matches_s = self.reg.complete(self.ctx, "s")
         self.assertEqual(completed_s, "s")
-        self.assertEqual(matches_s, ["shuffle", "sort", "speed", "status"])
+        self.assertEqual(matches_s, ["shuffle", "sort", "speed", "spotify", "status"])
+
+        # Spotify command & subcommand completion
+        self.assertEqual(self.reg.complete(self.ctx, "spot"), ("spotify ", ["spotify"]))
+        self.assertEqual(self.reg.complete(self.ctx, "spotify a"), ("spotify add", ["add"]))
+        self.assertEqual(self.reg.complete(self.ctx, "spotify dl o"), ("spotify dl o", ["on", "off"]))
+        self.assertEqual(self.reg.complete(self.ctx, "spotify dir ~"), ("spotify dir ~/", ["~/"]))
 
         # Argument completion: theme, eq presets/bands, sort + dir, bookmarks, tilde/paths
         self.assertEqual(self.reg.complete(self.ctx, "theme dr"), ("theme dracula", ["dracula"]))
@@ -1303,6 +1433,77 @@ class TestCommandRegistry(unittest.TestCase):
         self.assertEqual(self.ctx.messages[-1][0], "v2")
         self.assertEqual(reg.all_names(), ["foo"])
         self.assertEqual(reg.all_triggers(), ["f2", "foo"])
+
+    def test_spotify_commands_and_bare_url_paste(self) -> None:
+        track_url = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+        album_url = "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
+        pl_uri = "spotify:user:alice:playlist:37i9dQZF1DXcBWIGoYBM5M"
+
+        # Open modal via primary and aliases
+        for cmd in ("spotify", "sp", "spot"):
+            self.ctx.calls.clear()
+            self.reg.execute(self.ctx, cmd)
+            self.assertEqual(self.ctx.calls[-1][0], "open_spotify")
+
+        # Direct URL via spotify command -> prompt mode
+        self.reg.execute(self.ctx, f"spotify {track_url}")
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (track_url,), {"mode": "prompt"}))
+        self.reg.execute(self.ctx, f"sp {pl_uri}")
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (pl_uri,), {"mode": "prompt"}))
+
+        # add / replace subcommands and aliases
+        self.reg.execute(self.ctx, f"spotify add {album_url}")
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (album_url,), {"mode": "add"}))
+        self.reg.execute(self.ctx, f"sp append {track_url}")
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (track_url,), {"mode": "add"}))
+        self.reg.execute(self.ctx, f"spotify replace {pl_uri}")
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (pl_uri,), {"mode": "replace"}))
+        self.reg.execute(self.ctx, f"spot play {album_url}")
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (album_url,), {"mode": "replace"}))
+
+        # status / cancel / dir / download
+        self.reg.execute(self.ctx, "spotify status")
+        self.assertEqual(self.ctx.calls[-1][0], "show_spotify_status")
+        self.reg.execute(self.ctx, "spotify cancel")
+        self.assertEqual(self.ctx.calls[-1][0], "cancel_spotify_import")
+        self.reg.execute(self.ctx, "spotify dir")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_music_dir", (None,), {}))
+        self.reg.execute(self.ctx, 'spotify dir "/tmp/my music"')
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_music_dir", ("/tmp/my music",), {}))
+        self.reg.execute(self.ctx, "spotify download")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_download_missing", (None,), {}))
+        self.reg.execute(self.ctx, "spotify dl off")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_download_missing", (False,), {}))
+        self.reg.execute(self.ctx, "spotify download on")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_download_missing", (True,), {}))
+
+        # Bare Spotify URL/URI paste at NORMAL prompt
+        self.reg.execute(self.ctx, album_url)
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (album_url,), {"mode": "prompt"}))
+        self.reg.execute(self.ctx, f'"{pl_uri}"')
+        self.assertEqual(self.ctx.calls[-1], ("spotify_import", (pl_uri,), {"mode": "prompt"}))
+
+        # Applying ready choice without URL works when phase == "choice", else errors
+        with self.assertRaises(ValueError):
+            self.reg.execute(self.ctx, "spotify add")
+        with self.assertRaises(ValueError):
+            self.reg.execute(self.ctx, "spotify replace")
+        applied: list[str] = []
+        self.ctx.spotify_import_phase = "choice"  # type: ignore[attr-defined]
+        self.ctx.apply_spotify_import = applied.append  # type: ignore[attr-defined]
+        self.reg.execute(self.ctx, "spotify add")
+        self.reg.execute(self.ctx, "spotify replace")
+        self.assertEqual(applied, ["add", "replace"])
+
+        # Typo command with URL still produces fuzzy suggestion instead of silently importing
+        with self.assertRaises(ValueError) as typo_cm:
+            self.reg.execute(self.ctx, f"spotfy {track_url}")
+        self.assertIn("spotify", str(typo_cm.exception))
+
+        # Invalid arguments error cleanly
+        for bad in ("spotify not-a-link", "spotify add https://example.com", "spotify replace foo"):
+            with self.assertRaises(ValueError):
+                self.reg.execute(self.ctx, bad)
 
 
 # ===========================================================================
@@ -1433,15 +1634,36 @@ class TestKeyDecoderAndTerminalManager(unittest.TestCase):
             os.close(r_fd)
             os.close(w_fd)
 
-        # Real PTY lifecycle + SIGWINCH registration/restoration
+        # Real PTY lifecycle + SIGWINCH + Ctrl-S / Ctrl-V delivery (no XON/XOFF freeze)
+        import select
+        import termios
+
         master_fd, slave_fd = pty.openpty()
         orig_winch = signal.getsignal(signal.SIGWINCH)
         try:
+            orig_attrs = termios.tcgetattr(slave_fd)
             tm = TerminalManager(fd=slave_fd)
             self.assertTrue(tm.is_tty)
             self.assertTrue(tm.setup())
             self.assertTrue(tm.is_setup)
             self.assertTrue(tm.setup())  # idempotent
+
+            # IXON and IEXTEN must be cleared so Ctrl-S doesn't freeze stdout and Ctrl-V arrives
+            cur_attrs = termios.tcgetattr(slave_fd)
+            self.assertFalse(cur_attrs[0] & termios.IXON)
+            self.assertFalse(cur_attrs[3] & termios.IEXTEN)
+
+            dec = KeyDecoder()
+            os.write(master_fd, b"\x13\x16")  # Ctrl-S, Ctrl-V
+            r_in, _, _ = select.select([slave_fd], [], [], 0.5)
+            self.assertTrue(r_in)
+            self.assertEqual(read_keys_from_fd(slave_fd, dec), ["ctrl-s", "ctrl-v"])
+
+            # Writing output after Ctrl-S must NOT freeze/block
+            os.write(slave_fd, b"FRAME_OK")
+            r_out, _, _ = select.select([master_fd], [], [], 0.5)
+            self.assertTrue(r_out)
+            self.assertEqual(os.read(master_fd, 64), b"FRAME_OK")
 
             resized: list[tuple[int, int]] = []
             self.assertTrue(tm.register_resize_handler(lambda c, r: resized.append((c, r))))
@@ -1450,6 +1672,7 @@ class TestKeyDecoderAndTerminalManager(unittest.TestCase):
 
             tm.restore()
             self.assertFalse(tm.is_setup)
+            self.assertEqual(termios.tcgetattr(slave_fd), orig_attrs)
             self.assertEqual(signal.getsignal(signal.SIGWINCH), orig_winch)
             tm.restore()  # idempotent
         finally:

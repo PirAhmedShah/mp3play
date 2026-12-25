@@ -16,6 +16,8 @@ __all__ = [
     "EQ_MIN_DB",
     "EQ_MAX_DB",
     "DEFAULT_SUPPORTED_EXTS",
+    "DEFAULT_DOWNLOAD_WORKERS",
+    "MAX_DOWNLOAD_WORKERS",
     "RepeatMode",
     "PlayerMode",
     "ViewMode",
@@ -31,6 +33,9 @@ __all__ = [
     "AudioSettings",
     "SleepTimerState",
     "StatusMessage",
+    "DownloadProgress",
+    "ActiveDownloadItem",
+    "ImportProgress",
     "AppConfig",
     "PlayerSnapshot",
 ]
@@ -76,20 +81,37 @@ DEFAULT_SUPPORTED_EXTS: tuple[str, ...] = (
     ".webm",
     ".aiff",
 )
+DEFAULT_DOWNLOAD_WORKERS: int = 4
+MAX_DOWNLOAD_WORKERS: int = 32
 
 
 def _clamp_eq_db(val: float) -> float:
-    if isinstance(val, bool):
+    t = type(val)
+    if t is float:
+        f = val
+    elif t is int:
+        f = float(val)
+    elif isinstance(val, bool):
         raise ValueError(f"EQ gain must be a finite number, got bool: {val!r}")
-    f = float(val)
+    else:
+        f = float(val)
     if not math.isfinite(f):
         raise ValueError(f"EQ gain must be finite, got {val!r}")
-    clamped = round(max(EQ_MIN_DB, min(EQ_MAX_DB, f)), 2)
+    if f < EQ_MIN_DB:
+        f = EQ_MIN_DB
+    elif f > EQ_MAX_DB:
+        f = EQ_MAX_DB
+    clamped = round(f, 2)
     return 0.0 if clamped == 0.0 else clamped
 
 
 def _opt_int(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
+    if val is None:
+        return None
+    t = type(val)
+    if t is int:
+        return val
+    if t is bool or isinstance(val, bool):
         return None
     try:
         return int(val)
@@ -98,7 +120,14 @@ def _opt_int(val: Any) -> int | None:
 
 
 def _finite_float(val: Any, default: float = 0.0) -> float:
-    if val is None or isinstance(val, bool):
+    if val is None:
+        return default
+    t = type(val)
+    if t is float:
+        return val if math.isfinite(val) else default
+    if t is int:
+        return float(val)
+    if t is bool or isinstance(val, bool):
         return default
     try:
         f = float(val)
@@ -116,8 +145,7 @@ class RepeatMode(Enum):
 
     def next_mode(self) -> RepeatMode:
         """Cycle OFF -> ALL -> ONE -> OFF."""
-        order = (RepeatMode.OFF, RepeatMode.ALL, RepeatMode.ONE)
-        return order[(order.index(self) + 1) % len(order)]
+        return _NEXT_REPEAT_MODE[self]
 
     @property
     def symbol(self) -> str:
@@ -127,6 +155,13 @@ class RepeatMode(Enum):
         if self is RepeatMode.ONE:
             return "↻1"
         return ""
+
+
+_NEXT_REPEAT_MODE: dict[RepeatMode, RepeatMode] = {
+    RepeatMode.OFF: RepeatMode.ALL,
+    RepeatMode.ALL: RepeatMode.ONE,
+    RepeatMode.ONE: RepeatMode.OFF,
+}
 
 
 class PlayerMode(Enum):
@@ -163,14 +198,16 @@ class VisualizerStyle(Enum):
 
     def next_style(self) -> VisualizerStyle:
         """Cycle BARS -> MIRROR -> PEAKS -> WAVE -> OFF -> BARS."""
-        order = (
-            VisualizerStyle.BARS,
-            VisualizerStyle.MIRROR,
-            VisualizerStyle.PEAKS,
-            VisualizerStyle.WAVE,
-            VisualizerStyle.OFF,
-        )
-        return order[(order.index(self) + 1) % len(order)]
+        return _NEXT_VISUALIZER_STYLE[self]
+
+
+_NEXT_VISUALIZER_STYLE: dict[VisualizerStyle, VisualizerStyle] = {
+    VisualizerStyle.BARS: VisualizerStyle.MIRROR,
+    VisualizerStyle.MIRROR: VisualizerStyle.PEAKS,
+    VisualizerStyle.PEAKS: VisualizerStyle.WAVE,
+    VisualizerStyle.WAVE: VisualizerStyle.OFF,
+    VisualizerStyle.OFF: VisualizerStyle.BARS,
+}
 
 
 class PlaybackStatus(Enum):
@@ -230,6 +267,29 @@ class TrackMetadata:
     file_size: int = 0
     discovered: bool = False
 
+    def copy(self) -> TrackMetadata:
+        """Return an independent shallow copy without dict round-tripping."""
+        return TrackMetadata(
+            self.title,
+            self.artist,
+            self.album,
+            self.album_artist,
+            self.genre,
+            self.year,
+            self.track_number,
+            self.disc_number,
+            self.duration_ns,
+            self.bitrate,
+            self.sample_rate,
+            self.channels,
+            self.codec,
+            self.has_cover,
+            self.cover_mime,
+            self.mtime,
+            self.file_size,
+            self.discovered,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "title": self.title,
@@ -254,25 +314,35 @@ class TrackMetadata:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrackMetadata:
+        g = data.get
+        title = g("title")
+        artist = g("artist")
+        album = g("album")
+        album_artist = g("album_artist")
+        genre = g("genre")
+        year = g("year")
+        codec = g("codec")
+        cover_mime = g("cover_mime")
+        fsize = _opt_int(g("file_size"))
         return cls(
-            title="" if data.get("title") is None else str(data["title"]),
-            artist="" if data.get("artist") is None else str(data["artist"]),
-            album="" if data.get("album") is None else str(data["album"]),
-            album_artist="" if data.get("album_artist") is None else str(data["album_artist"]),
-            genre="" if data.get("genre") is None else str(data["genre"]),
-            year="" if data.get("year") is None else str(data["year"]),
-            track_number=_opt_int(data.get("track_number")),
-            disc_number=_opt_int(data.get("disc_number")),
-            duration_ns=_opt_int(data.get("duration_ns")),
-            bitrate=_opt_int(data.get("bitrate")),
-            sample_rate=_opt_int(data.get("sample_rate")),
-            channels=_opt_int(data.get("channels")),
-            codec="" if data.get("codec") is None else str(data["codec"]),
-            has_cover=bool(data.get("has_cover", False)),
-            cover_mime="" if data.get("cover_mime") is None else str(data["cover_mime"]),
-            mtime=_finite_float(data.get("mtime"), 0.0),
-            file_size=max(0, _opt_int(data.get("file_size")) or 0),
-            discovered=bool(data.get("discovered", False)),
+            "" if title is None else (title if type(title) is str else str(title)),
+            "" if artist is None else (artist if type(artist) is str else str(artist)),
+            "" if album is None else (album if type(album) is str else str(album)),
+            "" if album_artist is None else (album_artist if type(album_artist) is str else str(album_artist)),
+            "" if genre is None else (genre if type(genre) is str else str(genre)),
+            "" if year is None else (year if type(year) is str else str(year)),
+            _opt_int(g("track_number")),
+            _opt_int(g("disc_number")),
+            _opt_int(g("duration_ns")),
+            _opt_int(g("bitrate")),
+            _opt_int(g("sample_rate")),
+            _opt_int(g("channels")),
+            "" if codec is None else (codec if type(codec) is str else str(codec)),
+            bool(g("has_cover", False)),
+            "" if cover_mime is None else (cover_mime if type(cover_mime) is str else str(cover_mime)),
+            _finite_float(g("mtime"), 0.0),
+            fsize if (fsize is not None and fsize > 0) else 0,
+            bool(g("discovered", False)),
         )
 
 
@@ -284,35 +354,64 @@ class Track:
     meta: TrackMetadata = field(default_factory=TrackMetadata)
     favorite: bool = False
     play_count: int = 0
+    _cached_path: str | None = field(default=None, init=False, repr=False, compare=False)
+    _cached_filename: str = field(default="", init=False, repr=False, compare=False)
+    _cached_stem: str = field(default="", init=False, repr=False, compare=False)
+    _cached_ext: str = field(default="", init=False, repr=False, compare=False)
+
+    def _ensure_path_parts(self) -> None:
+        p = self.path
+        fname = os.path.basename(p)
+        stem, ext = os.path.splitext(fname)
+        self._cached_filename = fname
+        self._cached_stem = stem
+        self._cached_ext = ext.lower()
+        self._cached_path = p
 
     @property
     def filename(self) -> str:
-        return os.path.basename(self.path)
+        if self._cached_path is not self.path and self._cached_path != self.path:
+            self._ensure_path_parts()
+        return self._cached_filename
 
     @property
     def stem(self) -> str:
-        return os.path.splitext(self.filename)[0]
+        if self._cached_path is not self.path and self._cached_path != self.path:
+            self._ensure_path_parts()
+        return self._cached_stem
 
     @property
     def ext(self) -> str:
-        return os.path.splitext(self.filename)[1].lower()
+        if self._cached_path is not self.path and self._cached_path != self.path:
+            self._ensure_path_parts()
+        return self._cached_ext
 
     @property
     def display_title(self) -> str:
         title = self.meta.title.strip()
-        return title if title else self.stem
+        if title:
+            return title
+        if self._cached_path is not self.path and self._cached_path != self.path:
+            self._ensure_path_parts()
+        return self._cached_stem
 
     @property
     def display_artist(self) -> str:
-        artist = self.meta.artist.strip()
+        m = self.meta
+        artist = m.artist.strip()
         if artist:
             return artist
-        return self.meta.album_artist.strip()
+        return m.album_artist.strip()
 
     @property
     def display_label(self) -> str:
-        artist = self.display_artist
-        title = self.display_title
+        m = self.meta
+        artist = m.artist.strip() or m.album_artist.strip()
+        title = m.title.strip()
+        if not title:
+            if self._cached_path is not self.path and self._cached_path != self.path:
+                self._ensure_path_parts()
+            title = self._cached_stem
         return f"{artist} — {title}" if artist else title
 
 
@@ -333,11 +432,9 @@ class LoopPoints:
 
     @property
     def active(self) -> bool:
-        return (
-            self.start_ns is not None
-            and self.end_ns is not None
-            and self.end_ns > self.start_ns
-        )
+        s = self.start_ns
+        e = self.end_ns
+        return s is not None and e is not None and e > s
 
     def set_a(self, ns: int) -> None:
         self.start_ns = max(0, int(ns))
@@ -354,7 +451,7 @@ class LoopPoints:
         self.end_ns = None
 
     def copy(self) -> LoopPoints:
-        return LoopPoints(start_ns=self.start_ns, end_ns=self.end_ns)
+        return LoopPoints(self.start_ns, self.end_ns)
 
 
 @dataclass(slots=True)
@@ -368,14 +465,22 @@ class Bookmark:
     note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        created = _finite_float(self.created_at, time.time())
+        c = self.created_at
+        if type(c) is float and math.isfinite(c):
+            created = c
+        else:
+            created = _finite_float(c, time.time())
         pos = self.position_ns
-        if isinstance(pos, bool):
-            pos = 0
+        if type(pos) is int:
+            pos_int = pos if pos > 0 else 0
+        elif isinstance(pos, bool):
+            pos_int = 0
+        else:
+            pos_int = max(0, int(pos))
         return {
             "name": self.name,
             "track_path": self.track_path,
-            "position_ns": max(0, int(pos)),
+            "position_ns": pos_int,
             "created_at": created,
             "note": self.note,
         }
@@ -383,13 +488,22 @@ class Bookmark:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Bookmark:
         raw_pos = data["position_ns"]
-        if isinstance(raw_pos, bool):
+        if type(raw_pos) is int:
+            pos_ns = raw_pos if raw_pos > 0 else 0
+        elif isinstance(raw_pos, bool):
             raise ValueError("bookmark position_ns cannot be a bool")
-        pos_ns = max(0, int(raw_pos))
+        else:
+            pos_ns = max(0, int(raw_pos))
 
         raw_created = data.get("created_at")
         if raw_created is None:
             created_at = time.time()
+        elif type(raw_created) is float:
+            if not math.isfinite(raw_created):
+                raise ValueError("bookmark created_at must be finite")
+            created_at = raw_created
+        elif type(raw_created) is int:
+            created_at = float(raw_created)
         elif isinstance(raw_created, bool):
             raise ValueError("bookmark created_at cannot be a bool")
         else:
@@ -397,12 +511,15 @@ class Bookmark:
             if not math.isfinite(created_at):
                 raise ValueError("bookmark created_at must be finite")
 
+        raw_name = data["name"]
+        raw_tp = data["track_path"]
+        raw_note = data.get("note")
         return cls(
-            name=str(data["name"]),
-            track_path=str(data["track_path"]),
-            position_ns=pos_ns,
-            created_at=created_at,
-            note="" if data.get("note") is None else str(data["note"]),
+            raw_name if type(raw_name) is str else str(raw_name),
+            raw_tp if type(raw_tp) is str else str(raw_tp),
+            pos_ns,
+            created_at,
+            "" if raw_note is None else (raw_note if type(raw_note) is str else str(raw_note)),
         )
 
 
@@ -460,17 +577,18 @@ class AudioSettings:
         return 0.0 if self.muted else self.volume
 
     def copy(self) -> AudioSettings:
+        bands = self.eq_bands
         return AudioSettings(
-            volume=self.volume,
-            muted=self.muted,
-            pre_mute_volume=self.pre_mute_volume,
-            speed=self.speed,
-            balance=self.balance,
-            replay_gain=self.replay_gain,
-            eq_enabled=self.eq_enabled,
-            eq_preset=self.eq_preset,
-            eq_bands=list(self.eq_bands),
-            crossfade_ms=self.crossfade_ms,
+            self.volume,
+            self.muted,
+            self.pre_mute_volume,
+            self.speed,
+            self.balance,
+            self.replay_gain,
+            self.eq_enabled,
+            self.eq_preset,
+            bands.copy() if type(bands) is list else list(bands),
+            self.crossfade_ms,
         )
 
 
@@ -489,16 +607,17 @@ class SleepTimerState:
         if not self.active or self.mode != "time":
             return 0.0
         cur = time.monotonic() if now is None else now
-        return max(0.0, self.end_monotonic - cur)
+        rem = self.end_monotonic - cur
+        return rem if rem > 0.0 else 0.0
 
     def copy(self) -> SleepTimerState:
         return SleepTimerState(
-            active=self.active,
-            mode=self.mode,
-            end_monotonic=self.end_monotonic,
-            remaining_tracks=self.remaining_tracks,
-            action=self.action,
-            fade_out_secs=self.fade_out_secs,
+            self.active,
+            self.mode,
+            self.end_monotonic,
+            self.remaining_tracks,
+            self.action,
+            self.fade_out_secs,
         )
 
 
@@ -517,7 +636,7 @@ class StatusMessage:
         return cur < self.until
 
     def copy(self) -> StatusMessage:
-        return StatusMessage(text=self.text, level=self.level, until=self.until)
+        return StatusMessage(self.text, self.level, self.until)
 
 
 @dataclass(slots=True)
@@ -542,8 +661,46 @@ class AppConfig:
     music_dir: str = "~/Music"
     download_format: str = "mp3"
     download_quality: str = "320"
+    download_workers: int = DEFAULT_DOWNLOAD_WORKERS
     spotify_client_id: str = ""
     spotify_client_secret: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadProgress:
+    """Live per-track download progress emitted by TrackDownloader."""
+
+    track: Any
+    stage: str  # "searching" | "downloading" | "converting" | "tagging" | "done"
+    percent: float  # 0.0..100.0
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    speed_bps: float | None = None
+    eta_secs: float | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveDownloadItem:
+    """Snapshot of one currently active track download for UI/CLI display."""
+
+    label: str
+    percent: float = 0.0
+    stage: str = "downloading"  # "searching" | "downloading" | "converting" | "tagging"
+
+
+@dataclass(frozen=True, slots=True)
+class ImportProgress:
+    """Structured overall + active-track progress snapshot for a Spotify import."""
+
+    phase: str = "resolving"  # "resolving" | "scanning" | "downloading" | "done"
+    message: str = ""
+    overall_percent: float = 0.0
+    completed: int = 0
+    total: int = 0
+    existing: int = 0
+    failed: int = 0
+    active: tuple[ActiveDownloadItem, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,3 +740,12 @@ class PlayerSnapshot:
     show_art: bool = True
     eq_selected_band: int = 0
     spotify_phase: str = "input"
+    spotify_progress: str = ""
+    spotify_error: str = ""
+    spotify_summary: str = ""
+    spotify_preview: tuple[tuple[str, str, str], ...] = ()
+    spotify_cursor: int = 0
+    spotify_music_dir: str = ""
+    spotify_format: str = ""
+    spotify_overall_percent: float | None = None
+    spotify_active_downloads: tuple[ActiveDownloadItem, ...] = ()

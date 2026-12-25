@@ -1,33 +1,5 @@
 """mp3play - high-performance modal terminal audio player."""
 
-from __future__ import annotations
-
-from .models import (
-    BUILTIN_EQ_PRESETS,
-    DEFAULT_SUPPORTED_EXTS,
-    EQ_BAND_COUNT,
-    EQ_BAND_FREQS,
-    EQ_BAND_LABELS,
-    EQ_MAX_DB,
-    EQ_MIN_DB,
-    AppConfig,
-    AudioSettings,
-    Bookmark,
-    EqPreset,
-    LoopPoints,
-    PlaybackStatus,
-    PlayerMode,
-    PlayerSnapshot,
-    RepeatMode,
-    SleepTimerState,
-    SortKey,
-    StatusMessage,
-    Track,
-    TrackMetadata,
-    ViewMode,
-    VisualizerStyle,
-)
-
 __version__ = "2.1.0"
 __app_name__ = "mp3play"
 
@@ -58,3 +30,45 @@ __all__ = [
     "AppConfig",
     "PlayerSnapshot",
 ]
+
+_MODEL_EXPORTS = frozenset(
+    {
+        "BUILTIN_EQ_PRESETS",
+        "DEFAULT_SUPPORTED_EXTS",
+        "EQ_BAND_COUNT",
+        "EQ_BAND_FREQS",
+        "EQ_BAND_LABELS",
+        "EQ_MAX_DB",
+        "EQ_MIN_DB",
+        "AppConfig",
+        "AudioSettings",
+        "Bookmark",
+        "EqPreset",
+        "LoopPoints",
+        "PlaybackStatus",
+        "PlayerMode",
+        "PlayerSnapshot",
+        "RepeatMode",
+        "SleepTimerState",
+        "SortKey",
+        "StatusMessage",
+        "Track",
+        "TrackMetadata",
+        "ViewMode",
+        "VisualizerStyle",
+    }
+)
+
+
+def __getattr__(name: str):
+    if name in _MODEL_EXPORTS:
+        from . import models as _models
+
+        value = getattr(_models, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _MODEL_EXPORTS)

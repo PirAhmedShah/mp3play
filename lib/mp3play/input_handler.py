@@ -79,6 +79,56 @@ _SS3_KEYS: dict[str, str] = {
 _MAX_CSI_LEN = 32
 
 
+def _build_ascii_key_map() -> tuple[str | None, ...]:
+    table: list[str | None] = [None] * 128
+    for b in range(0x01, 0x1B):
+        table[b] = f"ctrl-{chr(ord('a') + b - 1)}"
+    table[0x08] = "backspace"
+    table[0x09] = "tab"
+    table[0x0A] = "enter"
+    table[0x0D] = "enter"
+    table[0x7F] = "backspace"
+    for b in range(0x20, 0x7F):
+        table[b] = chr(b)
+    return tuple(table)
+
+
+_ASCII_KEY_MAP: tuple[str | None, ...] = _build_ascii_key_map()
+_ALT_ASCII_MAP: tuple[str, ...] = tuple(
+    f"alt+{chr(b)}" if 0x20 <= b <= 0x7E else "" for b in range(128)
+)
+_SS3_KEYS_BYTES: dict[int, str] = {ord(k): v for k, v in _SS3_KEYS.items()}
+_CSI_SIMPLE_BYTES: dict[int, str] = {ord(k): v for k, v in _CSI_SIMPLE.items()}
+_CSI_EXACT_BYTES: dict[bytes, str] = {
+    b"1~": "home",
+    b"2~": "insert",
+    b"3~": "delete",
+    b"4~": "end",
+    b"5~": "pgup",
+    b"6~": "pgdn",
+    b"7~": "home",
+    b"8~": "end",
+    b"1;5A": "ctrl-up",
+    b"1;5B": "ctrl-down",
+    b"1;5C": "ctrl-right",
+    b"1;5D": "ctrl-left",
+    b"1;5H": "ctrl-home",
+    b"1;5F": "ctrl-end",
+    b"1;3A": "alt+up",
+    b"1;3B": "alt+down",
+    b"1;3C": "alt+right",
+    b"1;3D": "alt+left",
+    b"1;3H": "alt+home",
+    b"1;3F": "alt+end",
+    b"1;2A": "shift-up",
+    b"1;2B": "shift-down",
+    b"1;2C": "shift-right",
+    b"1;2D": "shift-left",
+    b"1;2H": "shift-home",
+    b"1;2F": "shift-end",
+}
+
+
 class TerminalManager:
     """Safe TTY cbreak manager with idempotent restore and SIGWINCH callback support."""
 
@@ -116,15 +166,32 @@ class TerminalManager:
         return self._old_term is not None
 
     def setup(self) -> bool:
-        """Enter cbreak mode if attached to a TTY. Idempotent."""
+        """Enter cbreak mode with XON/XOFF and IEXTEN disabled. Idempotent."""
         if self._old_term is not None:
             return True
         fd = self._resolve_fd()
         if fd is None or not self.is_tty:
             return False
         try:
-            self._old_term = termios.tcgetattr(fd)
+            old = termios.tcgetattr(fd)
+            self._old_term = [list(v) if isinstance(v, list) else v for v in old]
             tty.setcbreak(fd)
+            new = termios.tcgetattr(fd)
+            # Disable XON/XOFF software flow control so Ctrl-S reaches stdin
+            # instead of freezing terminal output, and disable IEXTEN so
+            # Ctrl-V / Ctrl-O aren't intercepted by the kernel line discipline.
+            flow_flags = (
+                getattr(termios, "IXON", 0)
+                | getattr(termios, "IXOFF", 0)
+                | getattr(termios, "IXANY", 0)
+            )
+            new[0] &= ~flow_flags
+            new[3] &= ~getattr(termios, "IEXTEN", 0)
+            termios.tcsetattr(fd, termios.TCSANOW, new)
+            try:
+                termios.tcflow(fd, termios.TCOON)
+            except (termios.error, OSError):
+                pass
             return True
         except (termios.error, OSError):
             self._old_term = None
@@ -226,52 +293,46 @@ class KeyDecoder:
 
     def feed(self, data: bytes | bytearray | memoryview) -> list[str]:
         """Decode raw stdin bytes into normalized key names and UTF-8 characters."""
-        if data:
-            self._buf.extend(data)
+        buf: bytes | bytearray
+        using_internal = bool(self._buf)
+        if using_internal:
+            if data:
+                self._buf.extend(data)
+            buf = self._buf
+        else:
+            if not data:
+                return []
+            buf = bytes(data) if isinstance(data, memoryview) else data
 
         keys: list[str] = []
-        buf = self._buf
+        append = keys.append
+        ascii_map = _ASCII_KEY_MAP
         n = len(buf)
         i = 0
 
         while i < n:
             b = buf[i]
 
-            # ---- Escape sequences ----
-            if b == 0x1B:
-                consumed, key, need_more = self._decode_escape(buf, i, n)
-                if need_more:
-                    break
-                if key is not None:
-                    keys.append(key)
-                i += consumed
-                continue
-
-            # ---- ASCII control & printable ----
             if b < 0x80:
-                if b == 0x0D:  # CR (collapse CRLF to single enter)
-                    keys.append("enter")
+                if b == 0x1B:
+                    consumed, key, need_more = self._decode_escape(buf, i, n)
+                    if need_more:
+                        break
+                    if key is not None:
+                        append(key)
+                    i += consumed
+                    continue
+                if b == 0x0D:
+                    append("enter")
                     if i + 1 < n and buf[i + 1] == 0x0A:
                         i += 2
                     else:
                         i += 1
-                elif b == 0x0A:  # LF
-                    keys.append("enter")
-                    i += 1
-                elif b in (0x7F, 0x08):  # DEL / BS
-                    keys.append("backspace")
-                    i += 1
-                elif b == 0x09:  # TAB
-                    keys.append("tab")
-                    i += 1
-                elif 0x01 <= b <= 0x1A:
-                    keys.append(f"ctrl-{chr(ord('a') + b - 1)}")
-                    i += 1
-                elif 0x20 <= b <= 0x7E:
-                    keys.append(chr(b))
-                    i += 1
-                else:
-                    i += 1
+                    continue
+                mapped = ascii_map[b]
+                if mapped is not None:
+                    append(mapped)
+                i += 1
                 continue
 
             # ---- Multi-byte UTF-8 ----
@@ -279,11 +340,14 @@ class KeyDecoder:
             if need_more:
                 break
             if ch is not None and ch.isprintable():
-                keys.append(ch)
+                append(ch)
             i += consumed
 
-        if i > 0:
-            del self._buf[:i]
+        if using_internal:
+            if i > 0:
+                del self._buf[:i]
+        elif i < n:
+            self._buf.extend(buf[i:])
         return keys
 
     @staticmethod
@@ -297,35 +361,50 @@ class KeyDecoder:
         return 0
 
     def _decode_utf8(
-        self, buf: bytearray, i: int, n: int
+        self, buf: bytes | bytearray, i: int, n: int
     ) -> tuple[str | None, int, bool]:
         lead = buf[i]
-        expected = self._utf8_seq_len(lead)
-        if expected == 0:
+        if 0xC2 <= lead <= 0xDF:
+            if i + 2 > n:
+                return None, 0, True
+            if (buf[i + 1] & 0xC0) != 0x80:
+                return None, 1, False
+            expected = 2
+        elif 0xE0 <= lead <= 0xEF:
+            avail = n - i
+            if avail < 3:
+                if avail == 2 and (buf[i + 1] & 0xC0) != 0x80:
+                    return None, 1, False
+                return None, 0, True
+            if (buf[i + 1] & 0xC0) != 0x80 or (buf[i + 2] & 0xC0) != 0x80:
+                return None, 1, False
+            expected = 3
+        elif 0xF0 <= lead <= 0xF4:
+            avail = n - i
+            if avail < 4:
+                for k in range(1, avail):
+                    if (buf[i + k] & 0xC0) != 0x80:
+                        return None, 1, False
+                return None, 0, True
+            if (
+                (buf[i + 1] & 0xC0) != 0x80
+                or (buf[i + 2] & 0xC0) != 0x80
+                or (buf[i + 3] & 0xC0) != 0x80
+            ):
+                return None, 1, False
+            expected = 4
+        else:
             # Stray continuation byte or invalid UTF-8 lead byte: skip 1 byte.
             return None, 1, False
 
-        avail = n - i
-        if avail < expected:
-            # Verify bytes received so far are valid UTF-8 continuation bytes.
-            for k in range(1, avail):
-                if (buf[i + k] & 0xC0) != 0x80:
-                    return None, 1, False
-            return None, 0, True
-
-        # Verify full sequence continuation bytes before decoding.
-        for k in range(1, expected):
-            if (buf[i + k] & 0xC0) != 0x80:
-                return None, 1, False
-
         try:
-            ch = bytes(buf[i : i + expected]).decode("utf-8")
+            ch = buf[i : i + expected].decode("utf-8")
             return ch, expected, False
         except UnicodeDecodeError:
             return None, 1, False
 
     def _decode_escape(
-        self, buf: bytearray, i: int, n: int
+        self, buf: bytes | bytearray, i: int, n: int
     ) -> tuple[int, str | None, bool]:
         """Decode an escape sequence starting at ``buf[i] == 0x1B``.
 
@@ -338,32 +417,31 @@ class KeyDecoder:
 
         nxt = buf[i + 1]
 
-        # Double Escape -> emit first esc, let loop parse the second
-        if nxt == 0x1B:
-            return 1, "esc", False
-
         # ---- CSI: ESC [ ... ----
-        if nxt == ord("["):
+        if nxt == 0x5B:  # '['
             return self._decode_csi(buf, i, n)
 
         # ---- SS3: ESC O <final> ----
-        if nxt == ord("O"):
+        if nxt == 0x4F:  # 'O'
             if i + 2 >= n:
                 return 0, None, True
-            final = chr(buf[i + 2])
-            mapped = _SS3_KEYS.get(final)
+            mapped = _SS3_KEYS_BYTES.get(buf[i + 2])
             if mapped is not None:
                 return 3, mapped, False
             # Not a recognized SS3 sequence: treat ESC O as alt+O, reprocess buf[i+2]
             return 2, "alt+O", False
 
-        # ---- Alt + Backspace ----
-        if nxt in (0x7F, 0x08):
-            return 2, "alt+backspace", False
-
         # ---- Alt + printable ASCII ----
         if 0x20 <= nxt <= 0x7E:
-            return 2, f"alt+{chr(nxt)}", False
+            return 2, _ALT_ASCII_MAP[nxt], False
+
+        # ---- Alt + Backspace ----
+        if nxt == 0x7F or nxt == 0x08:
+            return 2, "alt+backspace", False
+
+        # Double Escape -> emit first esc, let loop parse the second
+        if nxt == 0x1B:
+            return 1, "esc", False
 
         # ---- Alt + multi-byte UTF-8 ----
         if nxt >= 0x80:
@@ -378,25 +456,27 @@ class KeyDecoder:
         return 1, "esc", False
 
     def _decode_csi(
-        self, buf: bytearray, i: int, n: int
+        self, buf: bytes | bytearray, i: int, n: int
     ) -> tuple[int, str | None, bool]:
         start = i + 2
         if start >= n:
             return 0, None, True
 
-        # X10 mouse event: ESC [ M <cb> <cx> <cy>
-        if buf[start] == ord("M"):
-            if start + 4 > n:
-                return 0, None, True
-            cb = buf[start + 1]
-            btn = cb - 32
-            if btn & 64:
-                code = btn & 3
-                if code == 0:
-                    return 6, "wheel-up", False
-                if code == 1:
-                    return 6, "wheel-down", False
-            return 6, None, False
+        b0 = buf[start]
+        # Fast path for unparameterized CSI: ESC [ A/B/C/D/H/F/Z
+        if 0x40 <= b0 <= 0x7E:
+            if b0 == 0x4D:  # X10 mouse event: ESC [ M <cb> <cx> <cy>
+                if start + 4 > n:
+                    return 0, None, True
+                btn = buf[start + 1] - 32
+                if btn & 64:
+                    code = btn & 3
+                    if code == 0:
+                        return 6, "wheel-up", False
+                    if code == 1:
+                        return 6, "wheel-down", False
+                return 6, None, False
+            return 3, _CSI_SIMPLE_BYTES.get(b0), False
 
         # Scan CSI parameter/intermediate bytes until final byte in 0x40..0x7E
         j = start
@@ -404,10 +484,13 @@ class KeyDecoder:
         while j < limit:
             b = buf[j]
             if 0x40 <= b <= 0x7E:
-                params = bytes(buf[start:j]).decode("ascii", errors="ignore")
-                final = chr(b)
                 consumed = (j + 1) - i
-                return consumed, self._interpret_csi(params, final), False
+                seq = bytes(buf[start : j + 1]) if isinstance(buf, bytearray) else buf[start : j + 1]
+                exact = _CSI_EXACT_BYTES.get(seq)
+                if exact is not None:
+                    return consumed, exact, False
+                params = seq[:-1].decode("ascii", errors="ignore")
+                return consumed, self._interpret_csi(params, chr(b)), False
             if not (0x20 <= b <= 0x3F):
                 # Malformed CSI byte: emit esc and stop consuming bad bytes
                 return 1, "esc", False
@@ -464,15 +547,18 @@ class KeyDecoder:
 def read_keys_from_fd(fd: int, decoder: KeyDecoder) -> list[str]:
     """Drain all immediately available bytes from *fd* and decode into keys."""
     chunks: list[bytes] = []
+    sel = select.select
+    os_read = os.read
+    fds = (fd,)
     while True:
         try:
-            r, _, _ = select.select([fd], [], [], 0)
+            r, _, _ = sel(fds, (), (), 0)
         except (OSError, ValueError):
             break
         if not r:
             break
         try:
-            chunk = os.read(fd, 256)
+            chunk = os_read(fd, 4096)
         except OSError:
             break
         if not chunk:
@@ -480,7 +566,8 @@ def read_keys_from_fd(fd: int, decoder: KeyDecoder) -> list[str]:
         chunks.append(chunk)
     if not chunks:
         return []
-    return decoder.feed(b"".join(chunks))
+    payload = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    return decoder.feed(payload)
 
 
 class InputHandler:
@@ -490,7 +577,7 @@ class InputHandler:
         self,
         registry: CommandRegistry,
         *,
-        max_input: int = 256,
+        max_input: int = 1024,
         max_history: int = 500,
         initial_history: Sequence[str] = (),
     ) -> None:
@@ -511,6 +598,7 @@ class InputHandler:
         self.search_cursor: int = 0
         self.playlist_cursor: int = 0
         self.eq_selected_band: int = 0
+        self.spotify_cursor: int = 0
 
     def set_mode(self, mode: PlayerMode, ctx: Any | None = None) -> None:
         """Transition to *mode*, saving previous mode and initializing modal state."""
@@ -527,6 +615,7 @@ class InputHandler:
         elif mode == PlayerMode.SPOTIFY:
             self.buf = ""
             self.cursor = 0
+            self.spotify_cursor = 0
             self._hist_prefix = None
             self.hist_idx = len(self.history)
             if ctx is not None:
@@ -565,19 +654,19 @@ class InputHandler:
             return
         mode = self.mode
         try:
-            if mode == PlayerMode.NORMAL:
+            if mode is PlayerMode.NORMAL:
                 self._handle_normal(ctx, key)
-            elif mode == PlayerMode.MENU:
+            elif mode is PlayerMode.MENU:
                 self._handle_menu(ctx, key)
-            elif mode == PlayerMode.SEARCH:
+            elif mode is PlayerMode.SEARCH:
                 self._handle_search(ctx, key)
-            elif mode == PlayerMode.PLAYLIST:
+            elif mode is PlayerMode.PLAYLIST:
                 self._handle_playlist(ctx, key)
-            elif mode == PlayerMode.EQ:
+            elif mode is PlayerMode.EQ:
                 self._handle_eq(ctx, key)
-            elif mode == PlayerMode.HELP:
+            elif mode is PlayerMode.HELP:
                 self._handle_help(ctx, key)
-            elif mode == PlayerMode.SPOTIFY:
+            elif mode is PlayerMode.SPOTIFY:
                 self._handle_spotify(ctx, key)
         except ValueError as exc:
             ctx.say(str(exc), "err")
@@ -658,211 +747,228 @@ class InputHandler:
         else:
             ctx.show_help()
 
-    def _handle_normal(self, ctx: Any, key: str) -> None:
-        if key in ("enter", "\r", "\n"):
-            cmd = self.buf.strip()
-            self.buf = ""
-            self.cursor = 0
-            self._hist_prefix = None
-            if cmd:
-                if not self.history or self.history[-1] != cmd:
-                    self.history.append(cmd)
-                    if len(self.history) > self.max_history:
-                        del self.history[: len(self.history) - self.max_history]
-                self.hist_idx = len(self.history)
-                try:
-                    self.registry.execute(ctx, cmd)
-                except ValueError as exc:
-                    ctx.say(str(exc), "err")
-                except Exception as exc:
-                    ctx.say(f"internal error: {exc}", "err")
-            return
+    def _normal_enter(self, ctx: Any) -> None:
+        cmd = self.buf.strip()
+        self.buf = ""
+        self.cursor = 0
+        self._hist_prefix = None
+        if cmd:
+            if not self.history or self.history[-1] != cmd:
+                self.history.append(cmd)
+                if len(self.history) > self.max_history:
+                    del self.history[: len(self.history) - self.max_history]
+            self.hist_idx = len(self.history)
+            try:
+                self.registry.execute(ctx, cmd)
+            except ValueError as exc:
+                ctx.say(str(exc), "err")
+            except Exception as exc:
+                ctx.say(f"internal error: {exc}", "err")
 
-        if key in ("esc", "ctrl-u"):
+    def _normal_clear(self, _ctx: Any) -> None:
+        self.buf = ""
+        self.cursor = 0
+        self._hist_prefix = None
+        self.hist_idx = len(self.history)
+
+    def _normal_ctrl_c(self, ctx: Any) -> None:
+        if self.buf:
             self.buf = ""
             self.cursor = 0
             self._hist_prefix = None
             self.hist_idx = len(self.history)
-            return
+        else:
+            ctx.quit()
 
-        if key == "ctrl-c":
-            if self.buf:
-                self.buf = ""
-                self.cursor = 0
-                self._hist_prefix = None
-                self.hist_idx = len(self.history)
+    def _normal_backspace(self, _ctx: Any) -> None:
+        cur = self.cursor
+        if cur > 0:
+            if cur == len(self.buf):
+                self.buf = self.buf[:-1]
             else:
-                ctx.quit()
-            return
-
-        if key == "backspace":
-            if self.cursor > 0:
-                self.buf = self.buf[: self.cursor - 1] + self.buf[self.cursor :]
-                self.cursor -= 1
-                self._hist_prefix = None
-            return
-
-        if key in ("delete", "ctrl-d"):
-            if self.cursor < len(self.buf):
-                self.buf = self.buf[: self.cursor] + self.buf[self.cursor + 1 :]
-                self._hist_prefix = None
-            return
-
-        if key in ("left", "ctrl-b"):
-            self.cursor = max(0, self.cursor - 1)
-            return
-
-        if key in ("right", "ctrl-f"):
-            self.cursor = min(len(self.buf), self.cursor + 1)
-            return
-
-        if key in ("home", "ctrl-a"):
-            self.cursor = 0
-            return
-
-        if key in ("end", "ctrl-e"):
-            self.cursor = len(self.buf)
-            return
-
-        if key in ("ctrl-left", "alt+left", "alt+b"):
-            self._word_left()
-            return
-
-        if key in ("ctrl-right", "alt+right", "alt+f"):
-            self._word_right()
-            return
-
-        if key == "ctrl-k":
-            self.buf = self.buf[: self.cursor]
+                self.buf = self.buf[: cur - 1] + self.buf[cur:]
+            self.cursor = cur - 1
             self._hist_prefix = None
-            return
 
-        if key in ("ctrl-w", "alt+backspace"):
-            self._delete_prev_word()
-            return
+    def _normal_delete(self, _ctx: Any) -> None:
+        cur = self.cursor
+        if cur < len(self.buf):
+            self.buf = self.buf[:cur] + self.buf[cur + 1 :]
+            self._hist_prefix = None
 
-        if key in ("up", "ctrl-p"):
-            self._history_prev()
-            return
+    def _normal_left(self, _ctx: Any) -> None:
+        if self.cursor > 0:
+            self.cursor -= 1
 
-        if key in ("down", "ctrl-n"):
-            self._history_next()
-            return
+    def _normal_right(self, _ctx: Any) -> None:
+        if self.cursor < len(self.buf):
+            self.cursor += 1
 
-        if key == "tab":
-            completed, matches = self.registry.complete(ctx, self.buf)
-            if completed != self.buf:
-                self.buf = completed
-                self.cursor = len(self.buf)
-                self._hist_prefix = None
-            if len(matches) > 1:
-                preview = "  ".join(matches[:10])
-                if len(matches) > 10:
-                    preview += f"  (+{len(matches) - 10})"
-                ctx.say(preview, "info")
-            return
+    def _normal_home(self, _ctx: Any) -> None:
+        self.cursor = 0
 
-        if key == "ctrl-s":
-            self.set_mode(PlayerMode.SEARCH, ctx)
-            return
+    def _normal_end(self, _ctx: Any) -> None:
+        self.cursor = len(self.buf)
 
-        if key == "m" and not self.buf:
-            self.set_mode(PlayerMode.MENU, ctx)
-            return
+    def _normal_ctrl_k(self, _ctx: Any) -> None:
+        self.buf = self.buf[: self.cursor]
+        self._hist_prefix = None
 
-        if key == "?" and not self.buf:
-            self._open_help(ctx)
-            return
+    def _normal_tab(self, ctx: Any) -> None:
+        completed, matches = self.registry.complete(ctx, self.buf)
+        if completed != self.buf:
+            self.buf = completed
+            self.cursor = len(self.buf)
+            self._hist_prefix = None
+        if len(matches) > 1:
+            preview = "  ".join(matches[:10])
+            if len(matches) > 10:
+                preview += f"  (+{len(matches) - 10})"
+            ctx.say(preview, "info")
 
-        if len(key) == 1 and key.isprintable():
-            if len(self.buf) < self.max_input:
-                self.buf = self.buf[: self.cursor] + key + self.buf[self.cursor :]
-                self.cursor += 1
-                self._hist_prefix = None
+    _NORMAL_ACTIONS: dict[str, Callable[[InputHandler, Any], None]] = {
+        "enter": _normal_enter,
+        "esc": _normal_clear,
+        "ctrl-u": _normal_clear,
+        "ctrl-c": _normal_ctrl_c,
+        "backspace": _normal_backspace,
+        "delete": _normal_delete,
+        "ctrl-d": _normal_delete,
+        "left": _normal_left,
+        "ctrl-b": _normal_left,
+        "right": _normal_right,
+        "ctrl-f": _normal_right,
+        "home": _normal_home,
+        "ctrl-a": _normal_home,
+        "end": _normal_end,
+        "ctrl-e": _normal_end,
+        "ctrl-left": lambda self, _ctx: self._word_left(),
+        "alt+left": lambda self, _ctx: self._word_left(),
+        "alt+b": lambda self, _ctx: self._word_left(),
+        "ctrl-right": lambda self, _ctx: self._word_right(),
+        "alt+right": lambda self, _ctx: self._word_right(),
+        "alt+f": lambda self, _ctx: self._word_right(),
+        "ctrl-k": _normal_ctrl_k,
+        "ctrl-w": lambda self, _ctx: self._delete_prev_word(),
+        "alt+backspace": lambda self, _ctx: self._delete_prev_word(),
+        "up": lambda self, _ctx: self._history_prev(),
+        "ctrl-p": lambda self, _ctx: self._history_prev(),
+        "down": lambda self, _ctx: self._history_next(),
+        "ctrl-n": lambda self, _ctx: self._history_next(),
+        "tab": _normal_tab,
+        "ctrl-s": lambda self, ctx: self.set_mode(PlayerMode.SEARCH, ctx),
+    }
+
+    def _handle_normal(self, ctx: Any, key: str) -> None:
+        # Fast path for regular printable characters
+        if len(key) == 1:
+            if key == "\r" or key == "\n":
+                self._normal_enter(ctx)
+                return
+            if key == "m" and not self.buf:
+                self.set_mode(PlayerMode.MENU, ctx)
+                return
+            if key == "?" and not self.buf:
+                self._open_help(ctx)
+                return
+            if key.isprintable():
+                if len(self.buf) < self.max_input:
+                    cur = self.cursor
+                    if cur == len(self.buf):
+                        self.buf += key
+                    else:
+                        self.buf = self.buf[:cur] + key + self.buf[cur:]
+                    self.cursor = cur + 1
+                    self._hist_prefix = None
+                return
+
+        action = self._NORMAL_ACTIONS.get(key)
+        if action is not None:
+            action(self, ctx)
 
     # ------------------------------------------------------------------
-    # MENU mode
+    # MENU mode (O(1) dispatch table)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _menu_loop_cycle(ctx: Any) -> None:
+        lp = ctx.loop_points
+        if not lp.has_a:
+            ctx.set_loop_a(None)
+        elif not lp.has_b:
+            ctx.set_loop_b(None)
+        else:
+            ctx.clear_loop()
+
+    _MENU_ACTIONS: dict[str, Callable[[InputHandler, Any], None]] = {
+        "esc": lambda self, ctx: self.set_mode(PlayerMode.NORMAL, ctx),
+        "m": lambda self, ctx: self.set_mode(PlayerMode.NORMAL, ctx),
+        "q": lambda self, ctx: ctx.quit(),
+        "Q": lambda self, ctx: ctx.quit(),
+        "ctrl-c": lambda self, ctx: ctx.quit(),
+        " ": lambda self, ctx: ctx.toggle_pause(None),
+        "k": lambda self, ctx: ctx.toggle_pause(None),
+        "n": lambda self, ctx: ctx.next_track(),
+        "right": lambda self, ctx: ctx.next_track(),
+        "p": lambda self, ctx: ctx.prev_track(),
+        "left": lambda self, ctx: ctx.prev_track(),
+        "s": lambda self, ctx: ctx.set_shuffle(None),
+        "l": lambda self, ctx: ctx.set_repeat(ctx.repeat_mode.next_mode()),
+        "+": lambda self, ctx: ctx.set_volume(min(2.0, round(ctx.audio.volume + 0.05, 4))),
+        "=": lambda self, ctx: ctx.set_volume(min(2.0, round(ctx.audio.volume + 0.05, 4))),
+        "up": lambda self, ctx: ctx.set_volume(min(2.0, round(ctx.audio.volume + 0.05, 4))),
+        "wheel-up": lambda self, ctx: ctx.set_volume(min(2.0, round(ctx.audio.volume + 0.05, 4))),
+        "-": lambda self, ctx: ctx.set_volume(max(0.0, round(ctx.audio.volume - 0.05, 4))),
+        "_": lambda self, ctx: ctx.set_volume(max(0.0, round(ctx.audio.volume - 0.05, 4))),
+        "down": lambda self, ctx: ctx.set_volume(max(0.0, round(ctx.audio.volume - 0.05, 4))),
+        "wheel-down": lambda self, ctx: ctx.set_volume(max(0.0, round(ctx.audio.volume - 0.05, 4))),
+        "?": lambda self, ctx: self._open_help(ctx),
+        "M": lambda self, ctx: ctx.set_muted(None),
+        ",": lambda self, ctx: ctx.seek_relative(-5.0),
+        ".": lambda self, ctx: ctx.seek_relative(+5.0),
+        "<": lambda self, ctx: ctx.seek_relative(-30.0),
+        ">": lambda self, ctx: ctx.seek_relative(+30.0),
+        "[": lambda self, ctx: ctx.set_speed(max(0.25, round(ctx.audio.speed - 0.1, 4))),
+        "]": lambda self, ctx: ctx.set_speed(min(4.0, round(ctx.audio.speed + 0.1, 4))),
+        "\\": lambda self, ctx: ctx.set_speed(1.0),
+        "a": lambda self, ctx: InputHandler._menu_loop_cycle(ctx),
+        "f": lambda self, ctx: ctx.toggle_favorite(None),
+        "v": lambda self, ctx: ctx.set_view_mode(ctx.view_mode.toggle()),
+        "z": lambda self, ctx: ctx.set_visualizer(ctx.visualizer_style.next_style()),
+        "t": lambda self, ctx: ctx.next_theme(),
+        "e": lambda self, ctx: self.set_mode(PlayerMode.EQ, ctx),
+        "b": lambda self, ctx: self.set_mode(PlayerMode.PLAYLIST, ctx),
+        "/": lambda self, ctx: self.set_mode(PlayerMode.SEARCH, ctx),
+        "S": lambda self, ctx: self.set_mode(PlayerMode.SPOTIFY, ctx),
+        "i": lambda self, ctx: ctx.show_track_info(),
+        "r": lambda self, ctx: ctx.set_replay_gain(None),
+    }
 
     def _handle_menu(self, ctx: Any, key: str) -> None:
-        if key in ("esc", "m"):
-            self.set_mode(PlayerMode.NORMAL, ctx)
-        elif key in ("q", "Q", "ctrl-c"):
-            ctx.quit()
-        elif key in (" ", "k"):
-            ctx.toggle_pause(None)
-        elif key in ("n", "right"):
-            ctx.next_track()
-        elif key in ("p", "left"):
-            ctx.prev_track()
-        elif key == "s":
-            ctx.set_shuffle(None)
-        elif key == "l":
-            ctx.set_repeat(ctx.repeat_mode.next_mode())
-        elif key in ("+", "=", "up", "wheel-up"):
-            ctx.set_volume(min(2.0, round(ctx.audio.volume + 0.05, 4)))
-        elif key in ("-", "_", "down", "wheel-down"):
-            ctx.set_volume(max(0.0, round(ctx.audio.volume - 0.05, 4)))
-        elif key == "?":
-            self._open_help(ctx)
-        # Extended power keys
-        elif key == "M":
-            ctx.set_muted(None)
-        elif key == ",":
-            ctx.seek_relative(-5.0)
-        elif key == ".":
-            ctx.seek_relative(+5.0)
-        elif key == "<":
-            ctx.seek_relative(-30.0)
-        elif key == ">":
-            ctx.seek_relative(+30.0)
-        elif key == "[":
-            ctx.set_speed(max(0.25, round(ctx.audio.speed - 0.1, 4)))
-        elif key == "]":
-            ctx.set_speed(min(4.0, round(ctx.audio.speed + 0.1, 4)))
-        elif key == "\\":
-            ctx.set_speed(1.0)
-        elif key == "a":
-            lp = ctx.loop_points
-            if not lp.has_a:
-                ctx.set_loop_a(None)
-            elif not lp.has_b:
-                ctx.set_loop_b(None)
-            else:
-                ctx.clear_loop()
-        elif key == "f":
-            ctx.toggle_favorite(None)
-        elif key == "v":
-            ctx.set_view_mode(ctx.view_mode.toggle())
-        elif key == "z":
-            ctx.set_visualizer(ctx.visualizer_style.next_style())
-        elif key == "t":
-            ctx.next_theme()
-        elif key == "e":
-            self.set_mode(PlayerMode.EQ, ctx)
-        elif key == "b":
-            self.set_mode(PlayerMode.PLAYLIST, ctx)
-        elif key == "/":
-            self.set_mode(PlayerMode.SEARCH, ctx)
-        elif key == "i":
-            ctx.show_track_info()
-        elif key == "r":
-            ctx.set_replay_gain(None)
-        elif key == "S":
-            self.set_mode(PlayerMode.SPOTIFY, ctx)
+        action = self._MENU_ACTIONS.get(key)
+        if action is not None:
+            action(self, ctx)
 
     # ------------------------------------------------------------------
-    # SPOTIFY import mode (URL paste -> add/replace prompt)
+    # SPOTIFY import mode (URL paste -> progress -> preview & add/replace)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _clear_spotify_err(ctx: Any) -> None:
+        fn = getattr(ctx, "clear_spotify_error", None)
+        if callable(fn):
+            fn()
 
     def _handle_spotify(self, ctx: Any, key: str) -> None:
         phase_getter = getattr(ctx, "spotify_import_phase", "input")
         phase = phase_getter() if callable(phase_getter) else str(phase_getter or "input")
         target_back = (
             self.prev_mode
-            if self.prev_mode in (PlayerMode.MENU, PlayerMode.NORMAL)
+            if self.prev_mode in (PlayerMode.MENU, PlayerMode.NORMAL, PlayerMode.PLAYLIST)
             else PlayerMode.MENU
         )
+        preview_count = max(0, int(getattr(ctx, "spotify_preview_count", 0) or 0))
+        max_preview_idx = max(0, preview_count - 1)
 
         if phase == "choice":
             if key in ("r", "R"):
@@ -871,6 +977,31 @@ class InputHandler:
             elif key in ("a", "A"):
                 ctx.apply_spotify_import("add")
                 self.set_mode(PlayerMode.NORMAL, ctx)
+            elif key in ("f", "F"):
+                failed_cnt = max(0, int(getattr(ctx, "spotify_failed_count", 0) or 0))
+                retry_fn = getattr(ctx, "retry_spotify_failed", None)
+                if failed_cnt > 0 and callable(retry_fn):
+                    retry_fn(only_retryable=False)
+            elif key in ("i", "I"):
+                show_fail_fn = getattr(ctx, "show_spotify_failures", None)
+                if callable(show_fail_fn):
+                    show_fail_fn()
+            elif key in ("down", "j", "ctrl-n", "wheel-down"):
+                if preview_count > 0:
+                    self.spotify_cursor = min(max_preview_idx, self.spotify_cursor + 1)
+            elif key in ("up", "k", "ctrl-p", "wheel-up"):
+                if preview_count > 0:
+                    self.spotify_cursor = max(0, self.spotify_cursor - 1)
+            elif key in ("pgdn", "ctrl-d"):
+                if preview_count > 0:
+                    self.spotify_cursor = min(max_preview_idx, self.spotify_cursor + 10)
+            elif key in ("pgup", "ctrl-u"):
+                if preview_count > 0:
+                    self.spotify_cursor = max(0, self.spotify_cursor - 10)
+            elif key in ("g", "home"):
+                self.spotify_cursor = 0
+            elif key in ("G", "end"):
+                self.spotify_cursor = max_preview_idx
             elif key in ("esc", "ctrl-c", "q", "Q"):
                 cancel = getattr(ctx, "cancel_spotify_import", None)
                 if callable(cancel):
@@ -893,12 +1024,13 @@ class InputHandler:
                 cancel()
             self.buf = ""
             self.cursor = 0
+            self.spotify_cursor = 0
             self.set_mode(target_back, ctx)
             return
         if key in ("enter", "\r", "\n"):
             url = self.buf.strip()
             if not url:
-                ctx.say("paste a Spotify track or playlist link", "err")
+                ctx.say("paste a Spotify track, album, or playlist link", "err")
                 return
             self.buf = ""
             self.cursor = 0
@@ -907,14 +1039,22 @@ class InputHandler:
                 self.buf = url
                 self.cursor = len(url)
             return
+        if key in ("down", "wheel-down") and preview_count > 0:
+            self.spotify_cursor = min(max_preview_idx, self.spotify_cursor + 1)
+            return
+        if key in ("up", "wheel-up") and preview_count > 0:
+            self.spotify_cursor = max(0, self.spotify_cursor - 1)
+            return
         if key == "backspace":
             if self.cursor > 0:
                 self.buf = self.buf[: self.cursor - 1] + self.buf[self.cursor :]
                 self.cursor -= 1
+                self._clear_spotify_err(ctx)
             return
         if key in ("delete", "ctrl-d"):
             if self.cursor < len(self.buf):
                 self.buf = self.buf[: self.cursor] + self.buf[self.cursor + 1 :]
+                self._clear_spotify_err(ctx)
             return
         if key in ("left", "ctrl-b"):
             self.cursor = max(0, self.cursor - 1)
@@ -922,23 +1062,59 @@ class InputHandler:
         if key in ("right", "ctrl-f"):
             self.cursor = min(len(self.buf), self.cursor + 1)
             return
+        if key in ("ctrl-left", "alt+left", "alt+b"):
+            self._word_left()
+            return
+        if key in ("ctrl-right", "alt+right", "alt+f"):
+            self._word_right()
+            return
         if key in ("home", "ctrl-a"):
             self.cursor = 0
             return
         if key in ("end", "ctrl-e"):
             self.cursor = len(self.buf)
             return
+        if key == "ctrl-k":
+            self.buf = self.buf[: self.cursor]
+            self._clear_spotify_err(ctx)
+            return
         if key == "ctrl-u":
             self.buf = ""
             self.cursor = 0
+            self._clear_spotify_err(ctx)
             return
         if key in ("ctrl-w", "alt+backspace"):
             self._delete_prev_word()
+            self._clear_spotify_err(ctx)
+            return
+        if key == "ctrl-r":
+            failed_cnt = max(0, int(getattr(ctx, "spotify_failed_count", 0) or 0))
+            retry_fn = getattr(ctx, "retry_spotify_failed", None)
+            if failed_cnt > 0 and callable(retry_fn):
+                retry_fn(only_retryable=False)
+            return
+        if key == "ctrl-v":
+            paste_fn = getattr(ctx, "read_clipboard", None)
+            pasted = paste_fn() if callable(paste_fn) else None
+            if pasted:
+                clean_paste = " ".join(str(pasted).splitlines()).strip()
+                if clean_paste:
+                    max_url_len = max(self.max_input, 1024)
+                    room = max(0, max_url_len - len(self.buf))
+                    if room > 0:
+                        chunk = clean_paste[:room]
+                        self.buf = self.buf[: self.cursor] + chunk + self.buf[self.cursor :]
+                        self.cursor += len(chunk)
+                        self._clear_spotify_err(ctx)
+            else:
+                ctx.say("clipboard empty — use terminal paste (Ctrl+Shift+V)", "info")
             return
         if len(key) == 1 and key.isprintable():
-            if len(self.buf) < self.max_input:
+            max_url_len = max(self.max_input, 1024)
+            if len(self.buf) < max_url_len:
                 self.buf = self.buf[: self.cursor] + key + self.buf[self.cursor :]
                 self.cursor += 1
+                self._clear_spotify_err(ctx)
 
     # ------------------------------------------------------------------
     # SEARCH mode (live incremental fuzzy search)
@@ -1065,6 +1241,8 @@ class InputHandler:
                 self.playlist_cursor = max(0, min(self.playlist_cursor, max(0, new_total - 1)))
         elif key == "/":
             self.set_mode(PlayerMode.SEARCH, ctx)
+        elif key == "S":
+            self.set_mode(PlayerMode.SPOTIFY, ctx)
 
     # ------------------------------------------------------------------
     # EQ mode (interactive 10-band graphic equalizer)

@@ -10,16 +10,13 @@ capability)`` so 15–30 FPS UI redraws perform zero repeated image decoding.
 
 from __future__ import annotations
 
+import array
 import functools
 import hashlib
 import io
-import math
 import threading
 from pathlib import Path
 from typing import Any
-
-import numpy as np
-from PIL import Image, ImageOps
 
 from .themes import (
     ANSI_RESET,
@@ -45,197 +42,257 @@ ASCII_LUMINANCE_RAMP: str = " .:-=+*#%@"
 # Dark neutral backing when compositing images with alpha transparency.
 _ALPHA_BG_RGB: tuple[int, int, int] = (24, 24, 32)
 
+# Lazy Pillow loader so importing mp3play.art (and rendering placeholders or
+# running --no-art / --list) pays zero Pillow/NumPy import cost.
+_PIL_LOCK = threading.Lock()
+_PIL_LOADED: bool = False
+_PIL_IMAGE: Any = None
+_PIL_IMAGEOPS: Any = None
+
 # Thread-local transport slot so the LRU cache key stores only the 16-byte
 # blake2b digest rather than retaining megabytes of raw JPEG/PNG buffers.
 _tls = threading.local()
 
 
-def _decode_and_resize(raw_bytes: bytes, width: int, height: int) -> np.ndarray | None:
-    """Decode *raw_bytes* with Pillow and center-crop/resize to ``(height*2, width, 3)``."""
-    target_size = (width, height * 2)
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+def _load_pil() -> tuple[Any, Any]:
+    global _PIL_LOADED, _PIL_IMAGE, _PIL_IMAGEOPS
+    if _PIL_LOADED:
+        return _PIL_IMAGE, _PIL_IMAGEOPS
+    with _PIL_LOCK:
+        if not _PIL_LOADED:
             try:
-                img = ImageOps.exif_transpose(img)
+                from PIL import Image, ImageOps
+
+                _PIL_IMAGE = Image
+                _PIL_IMAGEOPS = ImageOps
+            except Exception:  # pragma: no cover - optional Pillow missing
+                _PIL_IMAGE = None
+                _PIL_IMAGEOPS = None
+            _PIL_LOADED = True
+        return _PIL_IMAGE, _PIL_IMAGEOPS
+
+
+def _decode_and_resize(raw_bytes: bytes, width: int, height: int) -> bytes | None:
+    """Decode *raw_bytes* with Pillow and center-crop/resize to flat RGB bytes."""
+    image_mod, imageops_mod = _load_pil()
+    if image_mod is None or imageops_mod is None:
+        return None
+    target_w = width
+    target_h = height * 2
+    target_size = (target_w, target_h)
+    expected_len = target_w * target_h * 3
+    try:
+        with image_mod.open(io.BytesIO(raw_bytes)) as img:
+            try:
+                img = imageops_mod.exif_transpose(img)
             except Exception:
                 pass
 
+            mode = img.mode
             # Scale 16-bit grayscale images down to 8-bit instead of letting
             # Pillow's convert("RGB") clamp all values > 255 to solid white.
-            if img.mode.startswith("I;16"):
-                arr16 = np.asarray(img, dtype=np.uint16)
+            if mode.startswith("I;16"):
+                vals = array.array("i")
+                vals.frombytes(img.convert("I").tobytes())
                 trns = img.info.get("transparency")
-                scaled8 = (arr16 >> 8).astype(np.uint8)
+                scaled_bytes = bytes((v >> 8) & 0xFF for v in vals)
                 if isinstance(trns, int):
-                    alpha = np.where(arr16 == trns, np.uint8(0), np.uint8(255))
-                    rgba = Image.fromarray(
-                        np.stack((scaled8, scaled8, scaled8, alpha), axis=-1)
+                    l_img = image_mod.frombytes("L", img.size, scaled_bytes)
+                    a_img = image_mod.frombytes(
+                        "L", img.size, bytes(0 if v == trns else 255 for v in vals)
                     )
-                    bg = Image.new("RGBA", rgba.size, (*_ALPHA_BG_RGB, 255))
-                    rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+                    rgba = image_mod.merge("RGBA", (l_img, l_img, l_img, a_img))
+                    bg = image_mod.new("RGBA", rgba.size, (*_ALPHA_BG_RGB, 255))
+                    rgb = image_mod.alpha_composite(bg, rgba).convert("RGB")
                 else:
-                    rgb = Image.fromarray(scaled8).convert("RGB")
+                    rgb = image_mod.frombytes("L", img.size, scaled_bytes).convert("RGB")
             # Composite transparent images (RGBA/LA/PA/RGBa or PNG tRNS chunk)
             # cleanly onto a dark neutral backing.
-            elif (
-                img.mode in ("RGBA", "LA", "PA", "RGBa")
-                or "transparency" in img.info
-            ):
+            elif mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in img.info:
                 rgba = img.convert("RGBA")
-                bg = Image.new("RGBA", rgba.size, (*_ALPHA_BG_RGB, 255))
-                rgb = Image.alpha_composite(bg, rgba).convert("RGB")
-            elif img.mode != "RGB":
+                bg = image_mod.new("RGBA", rgba.size, (*_ALPHA_BG_RGB, 255))
+                rgb = image_mod.alpha_composite(bg, rgba).convert("RGB")
+            elif mode != "RGB":
                 rgb = img.convert("RGB")
             else:
                 rgb = img
 
-            fitted = ImageOps.fit(
+            fitted = imageops_mod.fit(
                 rgb,
                 target_size,
-                method=Image.Resampling.LANCZOS,
+                method=image_mod.Resampling.LANCZOS,
                 centering=(0.5, 0.5),
             )
-            pixels = np.asarray(fitted, dtype=np.uint8)
-            if pixels.shape != (height * 2, width, 3):
+            raw_rgb = fitted.tobytes()
+            if len(raw_rgb) != expected_len:
                 return None
-            return pixels
+            return raw_rgb
     except Exception:
         return None
 
 
-def _render_pixels_truecolor(pixels: np.ndarray) -> tuple[str, ...]:
-    """Render ``(H*2, W, 3)`` uint8 RGB array as 24-bit half-block ANSI lines."""
-    rows_px, width, _ = pixels.shape
+def _render_pixels_truecolor(
+    raw_rgb: bytes, width: int, height: int
+) -> tuple[str, ...]:
+    """Render flat ``H*2 * W * 3`` RGB bytes as 24-bit half-block ANSI lines."""
+    stride = width * 3
     lines: list[str] = []
+    half_blk = UPPER_HALF_BLOCK
 
-    for y in range(0, rows_px, 2):
-        top_row = pixels[y]
-        bot_row = pixels[y + 1]
+    for row in range(height):
+        top_start = (row * 2) * stride
+        bot_start = top_start + stride
+        top = raw_rgb[top_start:bot_start]
+        bot = raw_rgb[bot_start : bot_start + stride]
+
         parts: list[str] = []
+        append = parts.append
         prev_top: tuple[int, int, int] | None = None
         prev_bot: tuple[int, int, int] | None = None
 
-        for x in range(width):
-            tr = int(top_row[x, 0])
-            tg = int(top_row[x, 1])
-            tb = int(top_row[x, 2])
-            br = int(bot_row[x, 0])
-            bg = int(bot_row[x, 1])
-            bb = int(bot_row[x, 2])
+        for tr, tg, tb, br, bg, bb in zip(
+            top[0::3], top[1::3], top[2::3], bot[0::3], bot[1::3], bot[2::3]
+        ):
             cur_top = (tr, tg, tb)
             cur_bot = (br, bg, bb)
 
-            if cur_top != prev_top and cur_bot != prev_bot:
-                parts.append(f"\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m")
-                prev_top = cur_top
-                prev_bot = cur_bot
-            elif cur_top != prev_top:
-                parts.append(f"\x1b[38;2;{tr};{tg};{tb}m")
+            if cur_top != prev_top:
+                if cur_bot != prev_bot:
+                    append(f"\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m{half_blk}")
+                    prev_bot = cur_bot
+                else:
+                    append(f"\x1b[38;2;{tr};{tg};{tb}m{half_blk}")
                 prev_top = cur_top
             elif cur_bot != prev_bot:
-                parts.append(f"\x1b[48;2;{br};{bg};{bb}m")
+                append(f"\x1b[48;2;{br};{bg};{bb}m{half_blk}")
                 prev_bot = cur_bot
+            else:
+                append(half_blk)
 
-            parts.append(UPPER_HALF_BLOCK)
-
-        parts.append(ANSI_RESET)
+        append(ANSI_RESET)
         lines.append("".join(parts))
 
     return tuple(lines)
 
 
-def _render_pixels_ansi256(pixels: np.ndarray) -> tuple[str, ...]:
-    """Render ``(H*2, W, 3)`` uint8 RGB array as xterm-256 half-block ANSI lines."""
-    rows_px, width, _ = pixels.shape
+def _render_pixels_ansi256(
+    raw_rgb: bytes, width: int, height: int
+) -> tuple[str, ...]:
+    """Render flat ``H*2 * W * 3`` RGB bytes as xterm-256 half-block ANSI lines."""
+    stride = width * 3
     lines: list[str] = []
+    half_blk = UPPER_HALF_BLOCK
+    to_x256 = rgb_to_xterm256
 
-    for y in range(0, rows_px, 2):
-        top_row = pixels[y]
-        bot_row = pixels[y + 1]
+    for row in range(height):
+        top_start = (row * 2) * stride
+        bot_start = top_start + stride
+        top = raw_rgb[top_start:bot_start]
+        bot = raw_rgb[bot_start : bot_start + stride]
+
         parts: list[str] = []
+        append = parts.append
         prev_fg: int = -1
         prev_bg: int = -1
 
-        for x in range(width):
-            fg = rgb_to_xterm256(
-                int(top_row[x, 0]), int(top_row[x, 1]), int(top_row[x, 2])
-            )
-            bg = rgb_to_xterm256(
-                int(bot_row[x, 0]), int(bot_row[x, 1]), int(bot_row[x, 2])
-            )
+        for tr, tg, tb, br, bg, bb in zip(
+            top[0::3], top[1::3], top[2::3], bot[0::3], bot[1::3], bot[2::3]
+        ):
+            fg = to_x256(tr, tg, tb)
+            bg_c = to_x256(br, bg, bb)
 
-            if fg != prev_fg and bg != prev_bg:
-                parts.append(f"\x1b[38;5;{fg};48;5;{bg}m")
+            if fg != prev_fg:
+                if bg_c != prev_bg:
+                    append(f"\x1b[38;5;{fg};48;5;{bg_c}m{half_blk}")
+                    prev_bg = bg_c
+                else:
+                    append(f"\x1b[38;5;{fg}m{half_blk}")
                 prev_fg = fg
-                prev_bg = bg
-            elif fg != prev_fg:
-                parts.append(f"\x1b[38;5;{fg}m")
-                prev_fg = fg
-            elif bg != prev_bg:
-                parts.append(f"\x1b[48;5;{bg}m")
-                prev_bg = bg
+            elif bg_c != prev_bg:
+                append(f"\x1b[48;5;{bg_c}m{half_blk}")
+                prev_bg = bg_c
+            else:
+                append(half_blk)
 
-            parts.append(UPPER_HALF_BLOCK)
-
-        parts.append(ANSI_RESET)
+        append(ANSI_RESET)
         lines.append("".join(parts))
 
     return tuple(lines)
 
 
 def _render_pixels_ascii(
-    pixels: np.ndarray,
+    raw_rgb: bytes,
+    width: int,
+    height: int,
     *,
     colored_ansi16: bool,
 ) -> tuple[str, ...]:
-    """Render ``(H*2, W, 3)`` uint8 RGB array as ASCII luminance art."""
-    # Average vertical pixel pairs -> (H, W, 3) float32
-    pair_rgb = 0.5 * (
-        pixels[0::2].astype(np.float32) + pixels[1::2].astype(np.float32)
-    )
-    # Rec. 601 perceived luminance in [0, 255]
-    lum = (
-        0.299 * pair_rgb[:, :, 0]
-        + 0.587 * pair_rgb[:, :, 1]
-        + 0.114 * pair_rgb[:, :, 2]
-    )
-    ramp_len = len(ASCII_LUMINANCE_RAMP)
-    indices = np.clip((lum * (ramp_len / 256.0)).astype(np.int32), 0, ramp_len - 1)
-
-    height, width = indices.shape
+    """Render flat ``H*2 * W * 3`` RGB bytes as ASCII luminance art."""
+    stride = width * 3
+    ramp = ASCII_LUMINANCE_RAMP
+    ramp_max = len(ramp) - 1
+    lum_scale = len(ramp) / 256.0
     lines: list[str] = []
 
     if not colored_ansi16:
-        for r in range(height):
-            row_idx = indices[r]
-            lines.append("".join(ASCII_LUMINANCE_RAMP[int(i)] for i in row_idx))
+        for row in range(height):
+            top_start = (row * 2) * stride
+            bot_start = top_start + stride
+            top = raw_rgb[top_start:bot_start]
+            bot = raw_rgb[bot_start : bot_start + stride]
+            chars: list[str] = []
+            append = chars.append
+            for tr, tg, tb, br, bg, bb in zip(
+                top[0::3], top[1::3], top[2::3], bot[0::3], bot[1::3], bot[2::3]
+            ):
+                # Rec. 601 luminance of averaged vertical pixel pair
+                lum = 0.1495 * (tr + br) + 0.2935 * (tg + bg) + 0.057 * (tb + bb)
+                idx = int(lum * lum_scale)
+                if idx > ramp_max:
+                    idx = ramp_max
+                elif idx < 0:
+                    idx = 0
+                append(ramp[idx])
+            lines.append("".join(chars))
         return tuple(lines)
 
-    for r in range(height):
-        row_idx = indices[r]
-        row_rgb = pair_rgb[r]
+    to_a16 = rgb_to_ansi16
+    for row in range(height):
+        top_start = (row * 2) * stride
+        bot_start = top_start + stride
+        top = raw_rgb[top_start:bot_start]
+        bot = raw_rgb[bot_start : bot_start + stride]
         parts: list[str] = []
+        append = parts.append
         prev_code: int = -1
 
-        for x in range(width):
-            ch = ASCII_LUMINANCE_RAMP[int(row_idx[x])]
-            code = rgb_to_ansi16(
-                int(row_rgb[x, 0] + 0.5),
-                int(row_rgb[x, 1] + 0.5),
-                int(row_rgb[x, 2] + 0.5),
-            )
+        for tr, tg, tb, br, bg, bb in zip(
+            top[0::3], top[1::3], top[2::3], bot[0::3], bot[1::3], bot[2::3]
+        ):
+            r_sum = tr + br
+            g_sum = tg + bg
+            b_sum = tb + bb
+            lum = 0.1495 * r_sum + 0.2935 * g_sum + 0.057 * b_sum
+            idx = int(lum * lum_scale)
+            if idx > ramp_max:
+                idx = ramp_max
+            elif idx < 0:
+                idx = 0
+            ch = ramp[idx]
+            code = to_a16((r_sum + 1) >> 1, (g_sum + 1) >> 1, (b_sum + 1) >> 1)
             if code != prev_code:
-                parts.append(f"\x1b[{code}m")
+                append(f"\x1b[{code}m{ch}")
                 prev_code = code
-            parts.append(ch)
+            else:
+                append(ch)
 
-        parts.append(ANSI_RESET)
+        append(ANSI_RESET)
         lines.append("".join(parts))
 
     return tuple(lines)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=16)
 def _render_cover_cached(
     digest: bytes,
     width: int,
@@ -252,20 +309,57 @@ def _render_cover_cached(
     if not raw_bytes:
         return None
 
-    pixels = _decode_and_resize(raw_bytes, width, height)
-    if pixels is None:
+    raw_rgb = _decode_and_resize(raw_bytes, width, height)
+    if raw_rgb is None:
         return None
 
     if capability == ColorCapability.TRUECOLOR:
-        return _render_pixels_truecolor(pixels)
+        return _render_pixels_truecolor(raw_rgb, width, height)
     if capability == ColorCapability.ANSI256:
-        return _render_pixels_ansi256(pixels)
+        return _render_pixels_ansi256(raw_rgb, width, height)
     if capability == ColorCapability.ANSI16:
-        return _render_pixels_ascii(pixels, colored_ansi16=True)
-    return _render_pixels_ascii(pixels, colored_ansi16=False)
+        return _render_pixels_ascii(raw_rgb, width, height, colored_ansi16=True)
+    return _render_pixels_ascii(raw_rgb, width, height, colored_ansi16=False)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=32)
+def _get_placeholder_palette(
+    theme: Theme, capability: ColorCapability
+) -> tuple[
+    tuple[str, str],
+    tuple[str, str],
+    tuple[str, str],
+    tuple[str, str],
+    tuple[str, str],
+    tuple[str, str],
+    tuple[str, str],
+    tuple[str, str],
+]:
+    """Pre-resolve the 8 ANSI (prefix, suffix) style pairs for a placeholder theme."""
+    if capability == ColorCapability.NONE:
+        empty = ("", "")
+        return (empty, empty, empty, empty, empty, empty, empty, empty)
+    engine = StyleEngine(theme, capability)
+    bg = theme.surface
+
+    def _pair(fg_c: str, bg_c: str, bold: bool = False) -> tuple[str, str]:
+        sample = engine.paint("\x00", fg=fg_c, bg=bg_c, bold=bold)
+        pre, _, suf = sample.partition("\x00")
+        return pre, suf
+
+    return (
+        _pair(theme.border, bg),            # 0: border
+        _pair(theme.accent, theme.highlight_bg, True),   # 1: note accent bold
+        _pair(theme.primary, theme.highlight_bg, True),  # 2: note primary bold
+        _pair(theme.primary, theme.highlight_bg),        # 3: label disc
+        _pair(theme.primary, bg),           # 4: ring
+        _pair(theme.secondary, bg),         # 5: sheen
+        _pair(theme.muted, bg),             # 6: vinyl outer
+        _pair(theme.text_dim, bg),          # 7: vinyl inner / bg
+    )
+
+
+@functools.lru_cache(maxsize=16)
 def _render_placeholder_cached(
     width: int,
     height: int,
@@ -273,12 +367,12 @@ def _render_placeholder_cached(
     capability: ColorCapability,
 ) -> tuple[str, ...]:
     """Build a styled vinyl / music-note placeholder card of exact ``(width, height)``."""
-    engine = StyleEngine(theme, capability)
-    bg = theme.surface
     colored = capability != ColorCapability.NONE
 
     # Very compact cards: padded tile with centered music note.
     if width < 6 or height < 4:
+        engine = StyleEngine(theme, capability)
+        bg = theme.surface
         cy = height // 2
         cx = width // 2
         lines: list[str] = []
@@ -298,81 +392,92 @@ def _render_placeholder_cached(
             lines.append(row)
         return tuple(lines)
 
+    palette = _get_placeholder_palette(theme, capability)
     inner_w = width - 2
     inner_h = height - 2
     cx = (inner_w - 1) * 0.5
     cy = (inner_h - 1) * 0.5
     # Terminal cells are roughly 1:2 (width:height), so scale axes to form a visual circle.
-    rx = max(1.0, min(inner_w * 0.44, inner_h * 0.92))
-    ry = max(1.0, min(inner_h * 0.44, inner_w * 0.24))
+    inv_rx = 1.0 / max(1.0, min(inner_w * 0.44, inner_h * 0.92))
+    inv_ry = 1.0 / max(1.0, min(inner_h * 0.44, inner_w * 0.24))
 
     two_note = inner_w >= 10 and inner_w % 2 == 0
     center_x = (inner_w // 2 - 1) if two_note else (inner_w // 2)
     center_y = (inner_h - 1) // 2
 
+    # Precompute horizontal normalized coords once across all rows.
+    nx_vals = [(x - cx) * inv_rx for x in range(inner_w)]
+    nx2_vals = [nx * nx for nx in nx_vals]
+
     lines = []
-    top_border = engine.paint("╭" + "─" * inner_w + "╮", fg=theme.border, bg=bg)
+    b_pre, b_suf = palette[0]
+    top_border = f"{b_pre}╭{'─' * inner_w}╮{b_suf}"
     if colored and not top_border.endswith(ANSI_RESET):
         top_border += ANSI_RESET
     lines.append(top_border)
 
+    # Squared distance thresholds matching 0.40, 0.50, 0.84, 0.86, 0.96.
+    d2_label = 0.16
+    d2_ring = 0.25
+    d2_edge = 0.7056
+    d2_sheen = 0.7396
+    d2_vinyl = 0.9216
+
     for y in range(inner_h):
-        ny = (y - cy) / ry
-        runs: list[tuple[str, str, bool, list[str]]] = [
-            (theme.border, bg, False, ["│"])
-        ]
+        ny = (y - cy) * inv_ry
+        ny2 = ny * ny
+        is_center_y = y == center_y
+
+        row_parts: list[str] = []
+        run_style = 0
+        run_chars: list[str] = ["│"]
 
         for x in range(inner_w):
-            # Centered music note emblem inside the vinyl spindle label.
-            if y == center_y and two_note and x == center_x:
-                ch, fg_c, bg_c, is_bold = "♪", theme.accent, theme.highlight_bg, True
-            elif y == center_y and two_note and x == center_x + 1:
-                ch, fg_c, bg_c, is_bold = "♫", theme.primary, theme.highlight_bg, True
-            elif y == center_y and not two_note and x == center_x:
-                ch, fg_c, bg_c, is_bold = "♫", theme.accent, theme.highlight_bg, True
+            if is_center_y and two_note and x == center_x:
+                ch, st = "♪", 1
+            elif is_center_y and two_note and x == center_x + 1:
+                ch, st = "♫", 2
+            elif is_center_y and not two_note and x == center_x:
+                ch, st = "♫", 1
             else:
-                nx = (x - cx) / rx
-                dist = math.hypot(nx, ny)
-                is_bold = False
-                if dist <= 0.40:
-                    # Vinyl center label disc.
-                    ch, fg_c, bg_c = " ", theme.primary, theme.highlight_bg
-                elif dist <= 0.50:
-                    # Crisp ring around the center label.
-                    ch, fg_c, bg_c = "·", theme.primary, bg
-                elif dist <= 0.96:
-                    # Grooved vinyl surface with subtle diagonal light sheen.
-                    diag = nx + ny
-                    if -0.95 <= diag <= -0.25 and dist <= 0.86:
-                        ch, fg_c, bg_c = "▒", theme.secondary, bg
-                    elif dist >= 0.84:
-                        ch, fg_c, bg_c = "░", theme.muted, bg
+                dist2 = nx2_vals[x] + ny2
+                if dist2 <= d2_label:
+                    ch, st = " ", 3
+                elif dist2 <= d2_ring:
+                    ch, st = "·", 4
+                elif dist2 <= d2_vinyl:
+                    diag = nx_vals[x] + ny
+                    if -0.95 <= diag <= -0.25 and dist2 <= d2_sheen:
+                        ch, st = "▒", 5
+                    elif dist2 >= d2_edge:
+                        ch, st = "░", 6
                     else:
-                        ch, fg_c, bg_c = "░", theme.text_dim, bg
+                        ch, st = "░", 7
                 else:
-                    ch, fg_c, bg_c = " ", theme.text_dim, bg
+                    ch, st = " ", 7
 
-            prev_fg, prev_bg, prev_bold, prev_chars = runs[-1]
-            if fg_c == prev_fg and bg_c == prev_bg and is_bold == prev_bold:
-                prev_chars.append(ch)
+            if st == run_style:
+                run_chars.append(ch)
             else:
-                runs.append((fg_c, bg_c, is_bold, [ch]))
+                pre, suf = palette[run_style]
+                row_parts.append(f"{pre}{''.join(run_chars)}{suf}")
+                run_style = st
+                run_chars = [ch]
 
-        prev_fg, prev_bg, prev_bold, prev_chars = runs[-1]
-        if theme.border == prev_fg and bg == prev_bg and not prev_bold:
-            prev_chars.append("│")
+        if run_style == 0:
+            run_chars.append("│")
+            row_parts.append(f"{b_pre}{''.join(run_chars)}{b_suf}")
         else:
-            runs.append((theme.border, bg, False, ["│"]))
+            pre, suf = palette[run_style]
+            row_parts.append(f"{pre}{''.join(run_chars)}{suf}")
+            row_parts.append(f"{b_pre}│{b_suf}")
 
-        row = "".join(
-            engine.paint("".join(chars), fg=fg_c, bg=bg_c, bold=is_bold)
-            for fg_c, bg_c, is_bold, chars in runs
-        )
+        row = "".join(row_parts)
         if colored and not row.endswith(ANSI_RESET):
             row += ANSI_RESET
         lines.append(row)
 
-    bot_border = engine.paint("╰" + "─" * inner_w + "╯", fg=theme.border, bg=bg)
+    bot_border = f"{b_pre}╰{'─' * inner_w}╯{b_suf}"
     if colored and not bot_border.endswith(ANSI_RESET):
         bot_border += ANSI_RESET
     lines.append(bot_border)

@@ -3,26 +3,25 @@
 Provides:
 - ``ColorCapability`` enum & ``detect_color_capability`` environment/TTY detector
 - Frozen, slotted ``Theme`` dataclass and 7 curated built-in themes in ``THEMES``
-- ``StyleEngine`` with cached ANSI escape sequences across TRUECOLOR / ANSI256 /
-  ANSI16 / NONE, Rich ``Theme`` conversion, RGB gradient interpolation, and
-  ANSI-aware / CJK-accurate ``cell_width`` + ``truncate_cells`` helpers.
+- ``StyleEngine`` with pre-compiled / cached ANSI escape sequences across
+  TRUECOLOR / ANSI256 / ANSI16 / NONE, cached Rich ``Theme`` conversion,
+  fast RGB gradient interpolation, and cached ANSI-aware / CJK-accurate
+  ``cell_width`` + ``truncate_cells`` helpers.
 """
 
 from __future__ import annotations
 
-import math
-import os
-import re
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from enum import Enum
 from functools import lru_cache
-from typing import Any, TextIO
+import os
+import re
+import sys
+from typing import TYPE_CHECKING, Any, Callable, TextIO
 
-from rich.cells import cell_len as _rich_cell_len
-from rich.cells import get_character_cell_size as _rich_char_width
-from rich.theme import Theme as RichTheme
+if TYPE_CHECKING:
+    from rich.theme import Theme as RichTheme
 
 __all__ = [
     "ANSI_RESET",
@@ -52,8 +51,10 @@ _ANSI_RE = re.compile(
     r"\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
 )
 
-# Strict 3- or 6-digit hexadecimal color body (no signs, prefixes, or underscores).
+# Strict 3- or 6-digit hexadecimal color body (kept for compatibility/reference).
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$")
+_HEX_CHARS_ISSUPERSET: Callable[[str], bool] = frozenset("0123456789abcdefABCDEF").issuperset
+_HEX_BYTE: tuple[str, ...] = tuple(f"{i:02x}" for i in range(256))
 
 # Exact xterm-256 6x6x6 cube channel levels and decision midpoints.
 _CUBE_LEVELS: tuple[int, ...] = (0, 95, 135, 175, 215, 255)
@@ -79,6 +80,21 @@ _ANSI16_PALETTE: tuple[tuple[int, int, int, int], ...] = (
     (96, 85, 255, 255),   # bright cyan
     (97, 255, 255, 255),  # bright white
 )
+
+# Lazily loaded rich.cells helpers (avoid importing rich on startup for ASCII paths).
+_lazy_rich_cell_len: Callable[[str], int] | None = None
+_lazy_rich_char_width: Callable[[str], int] | None = None
+
+
+def _get_rich_cells() -> tuple[Callable[[str], int], Callable[[str], int]]:
+    global _lazy_rich_cell_len, _lazy_rich_char_width
+    if _lazy_rich_cell_len is None:
+        from rich.cells import cell_len as _rc_len
+        from rich.cells import get_character_cell_size as _rc_char_w
+
+        _lazy_rich_cell_len = _rc_len
+        _lazy_rich_char_width = _rc_char_w
+    return _lazy_rich_cell_len, _lazy_rich_char_width  # type: ignore[return-value]
 
 
 class ColorCapability(Enum):
@@ -159,13 +175,22 @@ def detect_color_capability(
 # Color conversion helpers
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=1024)
+def _is_valid_hex_body(body: str) -> bool:
+    n = len(body)
+    return (n == 6 or n == 3) and _HEX_CHARS_ISSUPERSET(body)
+
+
+@lru_cache(maxsize=2048)
 def hex_to_rgb(color: str) -> tuple[int, int, int]:
     """Parse a hex color string (``#rrggbb``, ``rrggbb``, or ``#rgb``) into RGB."""
+    n = len(color)
+    if n == 7 and color[0] == "#" and _HEX_CHARS_ISSUPERSET(color[1:]):
+        val = int(color[1:], 16)
+        return (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF
     s = color.strip()
     if s.startswith("#"):
         s = s[1:]
-    if not _HEX_RE.match(s):
+    if not _is_valid_hex_body(s):
         raise ValueError(f"invalid hex color: {color!r}")
     if len(s) == 3:
         s = s[0] * 2 + s[1] * 2 + s[2] * 2
@@ -178,7 +203,7 @@ def rgb_to_hex(r: int, g: int, b: int) -> str:
     cr = 0 if r < 0 else (255 if r > 255 else int(r))
     cg = 0 if g < 0 else (255 if g > 255 else int(g))
     cb = 0 if b < 0 else (255 if b > 255 else int(b))
-    return f"#{cr:02x}{cg:02x}{cb:02x}"
+    return f"#{_HEX_BYTE[cr]}{_HEX_BYTE[cg]}{_HEX_BYTE[cb]}"
 
 
 def _cube_index(channel: int) -> int:
@@ -262,6 +287,14 @@ def rgb_to_ansi16(r: int, g: int, b: int) -> int:
     return best_code
 
 
+# Bounded caches for gradient_color(t, c1, c2, c3)
+_GRAD_ENDPOINTS_CACHE: dict[
+    tuple[str, str, str | None],
+    tuple[int, int, int, int, int, int, int, int, int, int, int, int],
+] = {}
+_GRAD_VAL_CACHE: dict[tuple[float, str, str, str | None], str] = {}
+
+
 def gradient_color(
     t: float,
     c1: str,
@@ -269,101 +302,125 @@ def gradient_color(
     c3: str | None = None,
 ) -> str:
     """Linearly interpolate between two or three hex colors at ``t`` in ``[0, 1]``."""
-    if math.isnan(t) or t <= 0.0:
+    if t <= 0.0 or t != t:
         r, g, b = hex_to_rgb(c1)
-        return f"#{r:02x}{g:02x}{b:02x}"
+        return f"#{_HEX_BYTE[r]}{_HEX_BYTE[g]}{_HEX_BYTE[b]}"
     if t >= 1.0:
-        end = c3 if c3 is not None else c2
-        r, g, b = hex_to_rgb(end)
-        return f"#{r:02x}{g:02x}{b:02x}"
+        r, g, b = hex_to_rgb(c3 if c3 is not None else c2)
+        return f"#{_HEX_BYTE[r]}{_HEX_BYTE[g]}{_HEX_BYTE[b]}"
 
+    vk = (t, c1, c2, c3)
+    cached = _GRAD_VAL_CACHE.get(vk)
+    if cached is not None:
+        return cached
+
+    ek = (c1, c2, c3)
+    ep = _GRAD_ENDPOINTS_CACHE.get(ek)
+    if ep is None:
+        r1, g1, b1 = hex_to_rgb(c1)
+        r2, g2, b2 = hex_to_rgb(c2)
+        if c3 is None:
+            r3, g3, b3 = r2, g2, b2
+        else:
+            r3, g3, b3 = hex_to_rgb(c3)
+        ep = (
+            r1, g1, b1,
+            r2 - r1, g2 - g1, b2 - b1,
+            r2, g2, b2,
+            r3 - r2, g3 - g2, b3 - b2,
+        )
+        if len(_GRAD_ENDPOINTS_CACHE) >= 256:
+            _GRAD_ENDPOINTS_CACHE.clear()
+        _GRAD_ENDPOINTS_CACHE[ek] = ep
+
+    r1, g1, b1, dr12, dg12, db12, r2, g2, b2, dr23, dg23, db23 = ep
     if c3 is None:
-        r1, g1, b1 = hex_to_rgb(c1)
-        r2, g2, b2 = hex_to_rgb(c2)
-        u = t
+        r = int(r1 + dr12 * t + 0.5)
+        g = int(g1 + dg12 * t + 0.5)
+        b = int(b1 + db12 * t + 0.5)
     elif t <= 0.5:
-        r1, g1, b1 = hex_to_rgb(c1)
-        r2, g2, b2 = hex_to_rgb(c2)
         u = t * 2.0
+        r = int(r1 + dr12 * u + 0.5)
+        g = int(g1 + dg12 * u + 0.5)
+        b = int(b1 + db12 * u + 0.5)
     else:
-        r1, g1, b1 = hex_to_rgb(c2)
-        r2, g2, b2 = hex_to_rgb(c3)
         u = (t - 0.5) * 2.0
+        r = int(r2 + dr23 * u + 0.5)
+        g = int(g2 + dg23 * u + 0.5)
+        b = int(b2 + db23 * u + 0.5)
 
-    r = int(r1 + (r2 - r1) * u + 0.5)
-    g = int(g1 + (g2 - g1) * u + 0.5)
-    b = int(b1 + (b2 - b1) * u + 0.5)
-    return rgb_to_hex(r, g, b)
+    res = f"#{_HEX_BYTE[r]}{_HEX_BYTE[g]}{_HEX_BYTE[b]}"
+    if len(_GRAD_VAL_CACHE) >= 4096:
+        _GRAD_VAL_CACHE.clear()
+    _GRAD_VAL_CACHE[vk] = res
+    return res
 
 
 # ---------------------------------------------------------------------------
 # Terminal cell-width & truncation utilities
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=4096)
+def _strip_ansi_cached(s: str) -> str:
+    return _ANSI_RE.sub("", s)
+
+
 def strip_ansi(s: str) -> str:
     """Remove ANSI CSI/OSC escape sequences from *s*."""
     if "\x1b" not in s:
         return s
+    if len(s) <= 512:
+        return _strip_ansi_cached(s)
     return _ANSI_RE.sub("", s)
+
+
+@lru_cache(maxsize=4096)
+def _cell_width_cached(s: str) -> int:
+    if "\x1b" in s:
+        s = _strip_ansi_cached(s)
+        if not s:
+            return 0
+        if s.isascii() and s.isprintable():
+            return len(s)
+    cell_len, _ = _get_rich_cells()
+    return cell_len(s)
 
 
 def cell_width(s: str) -> int:
     """Compute terminal display width of *s* in cells.
 
-    Uses a C-level printable-ASCII fast path, strips ANSI escape sequences if
-    present, and falls back to ``rich.cells.cell_len`` for CJK / emoji /
-    combining characters.
+    Uses a C-level printable-ASCII fast path, bounded LRU caching for short
+    strings, strips ANSI escape sequences if present, and falls back to
+    ``rich.cells.cell_len`` for CJK / emoji / combining characters.
     """
     if not s:
         return 0
     if s.isascii() and s.isprintable():
         return len(s)
+    if len(s) <= 512:
+        return _cell_width_cached(s)
     if "\x1b" in s:
         s = _ANSI_RE.sub("", s)
         if not s:
             return 0
         if s.isascii() and s.isprintable():
             return len(s)
-    return _rich_cell_len(s)
-
-
-def _truncate_plain(s: str, max_width: int, ellipsis: str) -> str:
-    """Truncate a plain (ANSI-free) string to at most *max_width* display cells."""
-    if max_width <= 0 or not s:
-        return ""
-
-    # Printable ASCII fast path (no wide chars or combining marks).
-    if s.isascii() and s.isprintable():
-        if len(s) <= max_width:
-            return s
-        ew = cell_width(ellipsis)
-        if ew == 0:
-            return s[:max_width]
-        if max_width <= ew:
-            return _fit_plain_exact(strip_ansi(ellipsis), max_width)
-        return s[: max_width - ew] + ellipsis
-
-    if _rich_cell_len(s) <= max_width:
-        return s
-
-    ew = cell_width(ellipsis)
-    if ew == 0:
-        return _fit_plain_exact(s, max_width)
-    if max_width <= ew:
-        return _fit_plain_exact(strip_ansi(ellipsis), max_width)
-
-    return _fit_plain_exact(s, max_width - ew) + ellipsis
+    cell_len, _ = _get_rich_cells()
+    return cell_len(s)
 
 
 def _fit_plain_exact(s: str, limit: int) -> str:
     """Return the longest prefix of ANSI-free *s* whose cell width <= *limit*."""
     if limit <= 0 or not s:
         return ""
+    if s.isascii() and s.isprintable():
+        return s[:limit]
+    _, char_width = _get_rich_cells()
     out: list[str] = []
     width = 0
     truncated = False
     for ch in s:
-        cw = _rich_char_width(ch)
+        cw = char_width(ch)
         if cw < 0:
             cw = 0
         if width + cw > limit:
@@ -378,25 +435,53 @@ def _fit_plain_exact(s: str, limit: int) -> str:
     return "".join(out)
 
 
-def truncate_cells(s: str, max_width: int, ellipsis: str = "…") -> str:
-    """Truncate *s* so its visible terminal width is at most *max_width* cells.
-
-    Preserves wide Unicode characters cleanly without splitting combining marks,
-    and keeps ANSI escape sequences balanced when *s* contains styled text.
-    """
+def _truncate_plain(s: str, max_width: int, ellipsis: str) -> str:
+    """Truncate a plain (ANSI-free) string to at most *max_width* display cells."""
     if max_width <= 0 or not s:
         return ""
 
+    # Printable ASCII fast path (no wide chars or combining marks).
+    if s.isascii() and s.isprintable():
+        if len(s) <= max_width:
+            return s
+        if not ellipsis:
+            return s[:max_width]
+        if ellipsis == "…":
+            return "…" if max_width == 1 else s[: max_width - 1] + "…"
+        ew = cell_width(ellipsis)
+        if ew == 0:
+            return s[:max_width]
+        if max_width <= ew:
+            return _fit_plain_exact(strip_ansi(ellipsis), max_width)
+        return s[: max_width - ew] + ellipsis
+
+    cell_len, _ = _get_rich_cells()
+    if cell_len(s) <= max_width:
+        return s
+
+    if not ellipsis:
+        return _fit_plain_exact(s, max_width)
+    ew = 1 if ellipsis == "…" else cell_width(ellipsis)
+    if ew == 0:
+        return _fit_plain_exact(s, max_width)
+    if max_width <= ew:
+        return _fit_plain_exact(strip_ansi(ellipsis), max_width)
+
+    return _fit_plain_exact(s, max_width - ew) + ellipsis
+
+
+def _truncate_cells_uncached(s: str, max_width: int, ellipsis: str) -> str:
     if "\x1b" not in s:
         return _truncate_plain(s, max_width, ellipsis)
 
     if cell_width(s) <= max_width:
         return s
 
-    ew = cell_width(ellipsis)
+    ew = 0 if not ellipsis else (1 if ellipsis == "…" else cell_width(ellipsis))
     if max_width <= ew:
         return _fit_plain_exact(strip_ansi(ellipsis), max_width)
 
+    _, char_width = _get_rich_cells()
     target = max_width - ew
     out: list[str] = []
     pending_ansi: list[str] = []
@@ -405,7 +490,6 @@ def truncate_cells(s: str, max_width: int, ellipsis: str = "…") -> str:
     saw_ansi = False
 
     def _finish() -> str:
-        # Remove any dangling zero-width joiners at the truncation boundary.
         while out and out[-1] == "\u200d":
             out.pop()
         if ellipsis:
@@ -416,39 +500,100 @@ def truncate_cells(s: str, max_width: int, ellipsis: str = "…") -> str:
 
     for match in _ANSI_RE.finditer(s):
         start, end = match.span()
-        # Process plain chunk before this escape sequence.
         if start > pos:
-            for ch in s[pos:start]:
-                cw = _rich_char_width(ch)
+            chunk = s[pos:start]
+            if chunk.isascii() and chunk.isprintable():
+                rem = target - width
+                if len(chunk) <= rem:
+                    if pending_ansi:
+                        out.extend(pending_ansi)
+                        pending_ansi.clear()
+                        saw_ansi = True
+                    out.append(chunk)
+                    width += len(chunk)
+                else:
+                    if rem > 0:
+                        if pending_ansi:
+                            out.extend(pending_ansi)
+                            pending_ansi.clear()
+                            saw_ansi = True
+                        out.append(chunk[:rem])
+                    return _finish()
+            else:
+                for ch in chunk:
+                    cw = char_width(ch)
+                    if cw < 0:
+                        cw = 0
+                    if width + cw > target:
+                        return _finish()
+                    if pending_ansi:
+                        out.extend(pending_ansi)
+                        pending_ansi.clear()
+                        saw_ansi = True
+                    out.append(ch)
+                    width += cw
+        pending_ansi.append(match.group(0))
+        pos = end
+
+    if pos < len(s):
+        chunk = s[pos:]
+        if chunk.isascii() and chunk.isprintable():
+            rem = target - width
+            if len(chunk) <= rem:
+                if pending_ansi:
+                    out.extend(pending_ansi)
+                    pending_ansi.clear()
+                    saw_ansi = True
+                out.append(chunk)
+            elif rem > 0:
+                if pending_ansi:
+                    out.extend(pending_ansi)
+                    pending_ansi.clear()
+                    saw_ansi = True
+                out.append(chunk[:rem])
+        else:
+            for ch in chunk:
+                cw = char_width(ch)
                 if cw < 0:
                     cw = 0
                 if width + cw > target:
-                    return _finish()
+                    break
                 if pending_ansi:
                     out.extend(pending_ansi)
                     pending_ansi.clear()
                     saw_ansi = True
                 out.append(ch)
                 width += cw
-        pending_ansi.append(match.group(0))
-        pos = end
-
-    # Process trailing plain chunk after the last escape sequence.
-    if pos < len(s):
-        for ch in s[pos:]:
-            cw = _rich_char_width(ch)
-            if cw < 0:
-                cw = 0
-            if width + cw > target:
-                break
-            if pending_ansi:
-                out.extend(pending_ansi)
-                pending_ansi.clear()
-                saw_ansi = True
-            out.append(ch)
-            width += cw
 
     return _finish()
+
+
+@lru_cache(maxsize=4096)
+def _truncate_cells_cached(s: str, max_width: int, ellipsis: str) -> str:
+    return _truncate_cells_uncached(s, max_width, ellipsis)
+
+
+def truncate_cells(s: str, max_width: int, ellipsis: str = "…") -> str:
+    """Truncate *s* so its visible terminal width is at most *max_width* cells.
+
+    Preserves wide Unicode characters cleanly without splitting combining marks,
+    and keeps ANSI escape sequences balanced when *s* contains styled text.
+    """
+    if max_width <= 0 or not s:
+        return ""
+
+    if s.isascii() and s.isprintable():
+        if len(s) <= max_width:
+            return s
+        if not ellipsis:
+            return s[:max_width]
+        if ellipsis == "…":
+            return "…" if max_width == 1 else s[: max_width - 1] + "…"
+        return _truncate_plain(s, max_width, ellipsis)
+
+    if len(s) <= 512:
+        return _truncate_cells_cached(s, max_width, ellipsis)
+    return _truncate_cells_uncached(s, max_width, ellipsis)
 
 
 # ---------------------------------------------------------------------------
@@ -507,11 +652,7 @@ class Theme:
 
     def color_map(self) -> dict[str, str]:
         """Return a mapping of all 31 palette field names to their hex values."""
-        return {
-            f.name: getattr(self, f.name)
-            for f in fields(self)
-            if f.name not in ("name", "description")
-        }
+        return dict(_get_compiled_theme(self).semantic_map)
 
 
 _THEME_COLOR_FIELDS: frozenset[str] = frozenset(
@@ -768,6 +909,67 @@ THEMES: dict[str, Theme] = {
 }
 
 
+@dataclass(slots=True)
+class _CompiledTheme:
+    """Pre-decoded lookup tables and cached RichTheme for an immutable ``Theme``."""
+
+    semantic_map: dict[str, str]
+    color_lookup: dict[str, str]
+    rgb_lookup: dict[str, tuple[int, int, int]]
+    viz_endpoints: tuple[int, int, int, int, int, int, int, int, int, int, int, int, str, str]
+    viz_hex_cache: dict[float, str]
+    rich_theme: Any  # RichTheme | None
+
+
+_COMPILED_THEME_CACHE: dict[Theme, _CompiledTheme] = {}
+
+
+def _get_compiled_theme(theme: Theme) -> _CompiledTheme:
+    compiled = _COMPILED_THEME_CACHE.get(theme)
+    if compiled is not None:
+        return compiled
+
+    semantic_map: dict[str, str] = {}
+    color_lookup: dict[str, str] = {}
+    rgb_lookup: dict[str, tuple[int, int, int]] = {}
+    for fname in _THEME_COLOR_FIELDS:
+        hx = getattr(theme, fname)
+        semantic_map[fname] = hx
+        color_lookup[fname] = hx
+        color_lookup[hx] = hx
+        try:
+            rgb = hex_to_rgb(hx)
+        except ValueError:
+            continue
+        rgb_lookup[fname] = rgb
+        rgb_lookup[hx] = rgb
+
+    r1, g1, b1 = hex_to_rgb(theme.viz_low)
+    r2, g2, b2 = hex_to_rgb(theme.viz_mid)
+    r3, g3, b3 = hex_to_rgb(theme.viz_high)
+    hex1 = f"#{_HEX_BYTE[r1]}{_HEX_BYTE[g1]}{_HEX_BYTE[b1]}"
+    hex3 = f"#{_HEX_BYTE[r3]}{_HEX_BYTE[g3]}{_HEX_BYTE[b3]}"
+    viz_endpoints = (
+        r1, g1, b1,
+        r2 - r1, g2 - g1, b2 - b1,
+        r2, g2, b2,
+        r3 - r2, g3 - g2, b3 - b2,
+        hex1, hex3,
+    )
+    compiled = _CompiledTheme(
+        semantic_map=semantic_map,
+        color_lookup=color_lookup,
+        rgb_lookup=rgb_lookup,
+        viz_endpoints=viz_endpoints,
+        viz_hex_cache={},
+        rich_theme=None,
+    )
+    if len(_COMPILED_THEME_CACHE) >= 32:
+        _COMPILED_THEME_CACHE.clear()
+    _COMPILED_THEME_CACHE[theme] = compiled
+    return compiled
+
+
 def get_theme(name: str, *, fallback: bool = True) -> Theme:
     """Look up a built-in theme by *name* (case-insensitive, ``_`` -> ``-``).
 
@@ -775,6 +977,9 @@ def get_theme(name: str, *, fallback: bool = True) -> Theme:
     default ``catppuccin`` theme instead of raising ``KeyError``.
     """
     if name:
+        theme = THEMES.get(name)
+        if theme is not None:
+            return theme
         key = name.strip().lower().replace("_", "-").replace(" ", "-")
         theme = THEMES.get(key)
         if theme is not None:
@@ -808,8 +1013,9 @@ class _GradientDescriptor:
 class StyleEngine:
     """Fast ANSI + Rich styling engine backed by a ``Theme`` and ``ColorCapability``.
 
-    Caches resolved ANSI escape codes per color and per attribute tuple so
-    high-FPS terminal rendering does minimal allocation.
+    Pre-compiles and caches resolved ANSI escape codes per color and per
+    attribute tuple across theme switches so high-FPS terminal rendering does
+    minimal allocation.
     """
 
     def __init__(
@@ -821,11 +1027,45 @@ class StyleEngine:
         self._capability: ColorCapability = (
             detect_color_capability() if capability is None else capability
         )
+        self._compiled: _CompiledTheme = _get_compiled_theme(self._theme)
+        self._color_lookup: dict[str, str] = self._compiled.color_lookup
+        self._rgb_lookup: dict[str, tuple[int, int, int]] = self._compiled.rgb_lookup
+        self._viz_hex_cache: dict[float, str] = self._compiled.viz_hex_cache
+
+        self._cap_theme_caches: dict[
+            tuple[Theme, ColorCapability],
+            tuple[
+                dict[str, str],
+                dict[str, str],
+                dict[tuple[str | None, str | None, bool, bool, bool, bool], str],
+            ],
+        ] = {}
         self._fg_cache: dict[str, str] = {}
         self._bg_cache: dict[str, str] = {}
         self._sgr_cache: dict[tuple[str | None, str | None, bool, bool, bool, bool], str] = {}
-        self._rich_theme_cache: RichTheme | None = None
+        self._rich_theme_cache: RichTheme | None = self._compiled.rich_theme
         self._bound_gradient = self._gradient_color
+        self._bind_active_caches()
+
+    def _bind_active_caches(self) -> None:
+        ck = (self._theme, self._capability)
+        entry = self._cap_theme_caches.get(ck)
+        if entry is None:
+            fg_cache: dict[str, str] = {}
+            bg_cache: dict[str, str] = {}
+            sgr_cache: dict[tuple[str | None, str | None, bool, bool, bool, bool], str] = {}
+            if self._capability != ColorCapability.NONE:
+                rgb_sgr = self._rgb_sgr_param
+                for token, (r, g, b) in self._rgb_lookup.items():
+                    param = rgb_sgr(r, g, b, is_bg=False)
+                    if param:
+                        fg_cache[token] = f"\x1b[{param}m"
+            entry = (fg_cache, bg_cache, sgr_cache)
+            if len(self._cap_theme_caches) >= 32:
+                self._cap_theme_caches.clear()
+            self._cap_theme_caches[ck] = entry
+        self._fg_cache, self._bg_cache, self._sgr_cache = entry
+        self._rich_theme_cache = self._compiled.rich_theme
 
     @property
     def theme(self) -> Theme:
@@ -836,35 +1076,50 @@ class StyleEngine:
         return self._capability
 
     def set_theme(self, theme: Theme | str) -> None:
-        """Switch the active theme and clear cached escape sequences."""
-        self._theme = theme if isinstance(theme, Theme) else get_theme(theme)
-        self._clear_caches()
+        """Switch the active theme and activate its cached escape sequences."""
+        new_theme = theme if isinstance(theme, Theme) else get_theme(theme)
+        if new_theme is self._theme:
+            return
+        self._theme = new_theme
+        self._compiled = _get_compiled_theme(new_theme)
+        self._color_lookup = self._compiled.color_lookup
+        self._rgb_lookup = self._compiled.rgb_lookup
+        self._viz_hex_cache = self._compiled.viz_hex_cache
+        self._bind_active_caches()
 
     def set_capability(self, capability: ColorCapability) -> None:
-        """Switch color capability level and clear cached escape sequences."""
+        """Switch color capability level and activate its cached escape sequences."""
         if capability != self._capability:
             self._capability = capability
-            self._clear_caches()
+            self._bind_active_caches()
 
     def _clear_caches(self) -> None:
         self._fg_cache.clear()
         self._bg_cache.clear()
         self._sgr_cache.clear()
+        self._cap_theme_caches.clear()
         self._rich_theme_cache = None
 
     def resolve_color(self, color: str | None) -> str | None:
         """Resolve a hex string or semantic ``Theme`` field name into a hex string."""
         if not color:
             return None
+        hit = self._color_lookup.get(color)
+        if hit is not None:
+            return hit
+        n = len(color)
+        if n == 7 and color[0] == "#" and _HEX_CHARS_ISSUPERSET(color[1:]):
+            return color
         stripped = color.strip()
         if not stripped:
             return None
-        if stripped.startswith("#"):
+        hit = self._color_lookup.get(stripped)
+        if hit is not None:
+            return hit
+        if stripped[0] == "#":
             body = stripped[1:]
-            return stripped if _HEX_RE.match(body) else None
-        if stripped in _THEME_COLOR_FIELDS:
-            return getattr(self._theme, stripped)
-        if _HEX_RE.match(stripped):
+            return stripped if _is_valid_hex_body(body) else None
+        if _is_valid_hex_body(stripped):
             return f"#{stripped}"
         return None
 
@@ -875,23 +1130,26 @@ class StyleEngine:
         c2: str,
         c3: str | None = None,
     ) -> str:
-        h1 = self.resolve_color(c1) or c1
-        h2 = self.resolve_color(c2) or c2
-        h3 = (self.resolve_color(c3) or c3) if c3 is not None else None
+        lookup = self._color_lookup
+        h1 = lookup.get(c1) or self.resolve_color(c1) or c1
+        h2 = lookup.get(c2) or self.resolve_color(c2) or c2
+        h3 = (lookup.get(c3) or self.resolve_color(c3) or c3) if c3 is not None else None
         return gradient_color(t, h1, h2, h3)
 
     def _color_sgr_param(self, color: str, *, is_bg: bool) -> str:
         """Return just the SGR parameter fragment (without ``\\x1b[`` / ``m``)."""
         if self._capability == ColorCapability.NONE:
             return ""
-        resolved = self.resolve_color(color)
-        if not resolved:
-            return ""
-        try:
-            r, g, b = hex_to_rgb(resolved)
-        except ValueError:
-            return ""
-        return self._rgb_sgr_param(r, g, b, is_bg=is_bg)
+        rgb = self._rgb_lookup.get(color)
+        if rgb is None:
+            resolved = self.resolve_color(color)
+            if not resolved:
+                return ""
+            try:
+                rgb = hex_to_rgb(resolved)
+            except ValueError:
+                return ""
+        return self._rgb_sgr_param(rgb[0], rgb[1], rgb[2], is_bg=is_bg)
 
     def _rgb_sgr_param(self, r: int, g: int, b: int, *, is_bg: bool) -> str:
         cap = self._capability
@@ -901,11 +1159,9 @@ class StyleEngine:
         cg = 0 if g < 0 else (255 if g > 255 else int(g))
         cb = 0 if b < 0 else (255 if b > 255 else int(b))
         if cap == ColorCapability.TRUECOLOR:
-            prefix = "48" if is_bg else "38"
-            return f"{prefix};2;{cr};{cg};{cb}"
+            return f"{'48' if is_bg else '38'};2;{cr};{cg};{cb}"
         if cap == ColorCapability.ANSI256:
-            prefix = "48" if is_bg else "38"
-            return f"{prefix};5;{rgb_to_xterm256(cr, cg, cb)}"
+            return f"{'48' if is_bg else '38'};5;{rgb_to_xterm256(cr, cg, cb)}"
         if cap == ColorCapability.ANSI16:
             code = rgb_to_ansi16(cr, cg, cb)
             return str(code + 10 if is_bg else code)
@@ -966,6 +1222,15 @@ class StyleEngine:
         if not text or self._capability == ColorCapability.NONE:
             return text
 
+        # Fast path for the most frequent case: foreground color only (no 6-tuple alloc).
+        if bg is None and not (bold or dim or italic or underline):
+            if not fg:
+                return text
+            prefix = self._fg_cache.get(fg)
+            if prefix is None:
+                prefix = self.fg_seq(fg)
+            return f"{prefix}{text}{ANSI_RESET}" if prefix else text
+
         key = (fg, bg, bold, dim, italic, underline)
         prefix = self._sgr_cache.get(key)
         if prefix is None:
@@ -996,8 +1261,34 @@ class StyleEngine:
 
     def viz_color(self, level: float) -> str:
         """Return the theme's interpolated spectrum hex color for *level* in ``[0, 1]``."""
-        t = self._theme
-        return gradient_color(level, t.viz_low, t.viz_mid, t.viz_high)
+        cache = self._viz_hex_cache
+        hit = cache.get(level)
+        if hit is not None:
+            return hit
+
+        r1, g1, b1, dr12, dg12, db12, r2, g2, b2, dr23, dg23, db23, hex1, hex3 = (
+            self._compiled.viz_endpoints
+        )
+        if level <= 0.0 or level != level:
+            return hex1
+        if level >= 1.0:
+            return hex3
+        if level <= 0.5:
+            u = level * 2.0
+            r = int(r1 + dr12 * u + 0.5)
+            g = int(g1 + dg12 * u + 0.5)
+            b = int(b1 + db12 * u + 0.5)
+        else:
+            u = (level - 0.5) * 2.0
+            r = int(r2 + dr23 * u + 0.5)
+            g = int(g2 + dg23 * u + 0.5)
+            b = int(b2 + db23 * u + 0.5)
+
+        res = f"#{_HEX_BYTE[r]}{_HEX_BYTE[g]}{_HEX_BYTE[b]}"
+        if len(cache) >= 2048:
+            cache.clear()
+        cache[level] = res
+        return res
 
     def rich_color_system(self) -> str | None:
         """Return the matching Rich ``Console(color_system=...)`` string."""
@@ -1014,6 +1305,11 @@ class StyleEngine:
         """Convert the active ``Theme`` into a ``rich.theme.Theme`` for Rich components."""
         if self._rich_theme_cache is not None:
             return self._rich_theme_cache
+        if self._compiled.rich_theme is not None:
+            self._rich_theme_cache = self._compiled.rich_theme
+            return self._rich_theme_cache
+
+        from rich.theme import Theme as RichTheme
 
         t = self._theme
         styles: dict[str, str] = {
@@ -1052,8 +1348,10 @@ class StyleEngine:
             "mode.search": f"bold {t.mode_search_fg} on {t.mode_search_bg}",
             "mode.playlist": f"bold {t.mode_playlist_fg} on {t.mode_playlist_bg}",
         }
-        self._rich_theme_cache = RichTheme(styles)
-        return self._rich_theme_cache
+        rt = RichTheme(styles)
+        self._compiled.rich_theme = rt
+        self._rich_theme_cache = rt
+        return rt
 
     gradient_color = _GradientDescriptor()
     cell_width = staticmethod(cell_width)

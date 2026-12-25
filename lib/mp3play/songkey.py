@@ -8,6 +8,7 @@ meaningful version qualifiers such as ``live``, ``acoustic`` and ``remix``.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import unicodedata
@@ -23,6 +24,8 @@ __all__ = [
 ]
 
 SONG_KEY_PREFIX = "mp3play:v1:"
+_SONG_KEY_PREFIX_LEN = len(SONG_KEY_PREFIX)
+_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 _COMBINING_RE = re.compile(r"[\u0300-\u036f]")
 _PARENS_RE = re.compile(r"[\(\[\{]([^()\[\]{}]*)[\)\]\}]")
@@ -68,6 +71,16 @@ _VERSION_MARKERS: tuple[str, ...] = (
     "slowed",
     "nightcore",
 )
+_NOISE_AND_YEAR_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(p) for p in _NOISE_PHRASES)
+    + r"|(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_VERSION_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(m) for m in _VERSION_MARKERS) + r")\b",
+    re.IGNORECASE,
+)
 _ARTIST_SPLIT_RE = re.compile(
     r"\s*(?:,|;|/|\||&|\+|\b(?:feat|ft|featuring|with|vs|versus|x)\b\.?)\s*",
     re.IGNORECASE,
@@ -75,37 +88,52 @@ _ARTIST_SPLIT_RE = re.compile(
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _NON_ALNUM_RE = re.compile(r"[^0-9a-z]+", re.ASCII)
 _WORD_SPLIT_RE = re.compile(r"[\s_\-]+")
+_TRAILING_SEP_RE = re.compile(r"\s*[-–—]\s*$")
+_IS_POSIX = os.name == "posix"
 
 
 def _strip_accents(text: str) -> str:
+    if text.isascii():
+        return text
     decomposed = unicodedata.normalize("NFKD", text)
     return _COMBINING_RE.sub("", decomposed)
 
 
 def _basic_clean(text: str) -> str:
-    s = _strip_accents(str(text or "")).casefold()
-    s = s.replace("’", "'").replace("`", "'")
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+    if not text:
+        return ""
+    s = text if type(text) is str else str(text)
+    if s.isascii():
+        s = s.lower()
+        if "`" in s:
+            s = s.replace("`", "'")
+    else:
+        s = _strip_accents(s).casefold()
+        if "’" in s:
+            s = s.replace("’", "'")
+        if "`" in s:
+            s = s.replace("`", "'")
+    return " ".join(s.split())
 
 
 def _remove_noise_phrases(text: str) -> str:
-    out = text
-    for phrase in _NOISE_PHRASES:
-        out = re.sub(rf"\b{re.escape(phrase)}\b", " ", out, flags=re.IGNORECASE)
-    # Remove standalone years left behind by "Remastered 2011" / "2015 Remaster"
-    out = _YEAR_RE.sub(" ", out)
-    return re.sub(r"\s+", " ", out).strip()
+    if not text:
+        return ""
+    out = _NOISE_AND_YEAR_RE.sub(" ", text)
+    return " ".join(out.split())
 
 
 def _has_version_marker(text: str) -> bool:
-    low = text.casefold()
-    return any(re.search(rf"\b{re.escape(mark)}\b", low) for mark in _VERSION_MARKERS)
+    low = text if text.isascii() else text.casefold()
+    return _VERSION_RE.search(low) is not None
 
 
 def _normalize_words(text: str) -> str:
-    s = _NON_ALNUM_RE.sub(" ", _basic_clean(text))
-    return re.sub(r"\s+", " ", s).strip()
+    return _NON_ALNUM_RE.sub(" ", _basic_clean(text)).strip()
+
+
+def _normalize_words_clean(cleaned_text: str) -> str:
+    return _NON_ALNUM_RE.sub(" ", cleaned_text).strip()
 
 
 def canonical_title(title: str) -> str:
@@ -118,36 +146,45 @@ def canonical_title(title: str) -> str:
     # containing version markers (live/remix/acoustic/...) are retained.
     kept_versions: list[str] = []
 
-    def _replace_bracket(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        if not inner:
-            return " "
-        # Strip featured-artist credits even when they are the whole bracket.
-        inner_no_feat = _FEAT_TAIL_RE.sub("", " " + inner).strip()
-        if not inner_no_feat:
-            return " "
-        if _has_version_marker(inner_no_feat):
-            cleaned = _remove_noise_phrases(inner_no_feat)
-            cleaned = _FEAT_TAIL_RE.sub("", " " + cleaned).strip()
-            if cleaned:
-                kept_versions.append(cleaned)
-            return " "
-        # Drop common noise brackets such as "(Official Audio)" or "(2011 Remaster)".
-        cleaned = _remove_noise_phrases(inner_no_feat)
-        if not cleaned or not _normalize_words(cleaned):
-            return " "
-        # Unknown descriptive suffix (e.g. "- Bonus Track"): drop it to stay loose.
-        return " "
+    if "(" in raw or "[" in raw or "{" in raw:
 
-    base = _PARENS_RE.sub(_replace_bracket, raw)
-    base = _FEAT_TAIL_RE.sub("", " " + base).strip()
+        def _replace_bracket(match: re.Match[str]) -> str:
+            inner = match.group(1).strip()
+            if not inner:
+                return " "
+            # Strip featured-artist credits even when they are the whole bracket.
+            if "feat" in inner or "ft" in inner or "with" in inner:
+                inner_no_feat = _FEAT_TAIL_RE.sub("", " " + inner).strip()
+            else:
+                inner_no_feat = inner
+            if not inner_no_feat:
+                return " "
+            if _VERSION_RE.search(inner_no_feat) is not None:
+                cleaned = _remove_noise_phrases(inner_no_feat)
+                if "feat" in cleaned or "ft" in cleaned or "with" in cleaned:
+                    cleaned = _FEAT_TAIL_RE.sub("", " " + cleaned).strip()
+                if cleaned:
+                    kept_versions.append(cleaned)
+                return " "
+            # Drop noise and unknown descriptive brackets to stay loose.
+            return " "
+
+        base = _PARENS_RE.sub(_replace_bracket, raw)
+    else:
+        base = raw
+
+    if "feat" in base or "ft" in base or "with" in base:
+        base = _FEAT_TAIL_RE.sub("", " " + base).strip()
     base = _remove_noise_phrases(base)
     # Remove trailing separators left by dropped suffixes.
-    base = re.sub(r"\s*[-–—]\s*$", "", base)
-    base = _normalize_words(base)
+    if base and base[-1] in "-–—":
+        base = _TRAILING_SEP_RE.sub("", base)
+    base = _normalize_words_clean(base)
+    if not kept_versions:
+        return base
     parts = [base] if base else []
     for ver in kept_versions:
-        ver_norm = _normalize_words(ver)
+        ver_norm = _normalize_words_clean(ver)
         if ver_norm and ver_norm not in parts:
             parts.append(ver_norm)
     return " ".join(parts)
@@ -158,35 +195,43 @@ def canonical_artist(artist: str) -> str:
     raw = _basic_clean(artist)
     if not raw:
         return ""
-    raw = raw.replace(" ft.", " ft ").replace("feat.", "feat ")
+    if " ft." in raw:
+        raw = raw.replace(" ft.", " ft ")
+    if "feat." in raw:
+        raw = raw.replace("feat.", "feat ")
     # Keep the first credited artist for stable matching across provider styles.
     primary = _ARTIST_SPLIT_RE.split(raw, maxsplit=1)[0]
     primary = _remove_noise_phrases(primary)
-    return _normalize_words(primary)
+    return _normalize_words_clean(primary)
 
 
 def _key_from_canonical(title_c: str, artist_c: str) -> str:
-    import hashlib
-
     payload = f"{title_c}\x1f{artist_c}".encode("utf-8")
     return SONG_KEY_PREFIX + hashlib.sha256(payload).hexdigest()
 
 
 def song_key(title: str, artist: str) -> str:
     """Compute the canonical song key for a title and singer/artist pair."""
-    ct = canonical_title(title)
-    ca = canonical_artist(artist)
-    return _key_from_canonical(ct, ca)
+    return _key_from_canonical(canonical_title(title), canonical_artist(artist))
 
 
 def filename_artist_title(path: str | os.PathLike[str]) -> tuple[str, str]:
     """Extract an approximate ``(title, artist)`` pair from a filename stem."""
-    stem = os.path.splitext(os.path.basename(os.fspath(path)))[0]
+    raw_path = path if type(path) is str else os.fspath(path)
+    if _IS_POSIX:
+        slash = raw_path.rfind("/")
+        base = raw_path[slash + 1 :] if slash >= 0 else raw_path
+        dot = base.rfind(".")
+        stem = base[:dot] if dot > 0 else base
+    else:
+        stem = os.path.splitext(os.path.basename(raw_path))[0]
     for sep in (" - ", " – ", " — ", "_-_", "__"):
         if sep in stem:
             artist, title = stem.split(sep, 1)
-            if artist.strip() and title.strip():
-                return title.strip(), artist.strip()
+            artist_s = artist.strip()
+            title_s = title.strip()
+            if artist_s and title_s:
+                return title_s, artist_s
     return stem.strip(), ""
 
 
@@ -199,8 +244,8 @@ def is_song_key(value: str) -> bool:
     """Return whether ``value`` looks like a generated mp3play song key."""
     if not value.startswith(SONG_KEY_PREFIX):
         return False
-    digest = value[len(SONG_KEY_PREFIX) :]
-    return len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    digest = value[_SONG_KEY_PREFIX_LEN:]
+    return len(digest) == 64 and all(c in _HEX_CHARS for c in digest)
 
 
 def key_for_metadata(title: str, artist: str, path: str | os.PathLike[str]) -> str:
