@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "mp3play — Spotify Playlist Importer",
+  "version": "1.1.0",
+  "description": "Read all tracks (100+ songs) from an open Spotify tab and launch mp3play TUI on demand via Chrome Native Messaging (no background daemon).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArs/p04SxQLB9DWFTT/XllKke7GA1748CEQ6lADP0wbcitoRKa3pSgN84KGR0r01kG8WfW/8qC75g1xvW2RAbzRJQTRN44Y8TRhGe814jAv3XWPWw/hpswBjj1jwvzKRE0bmARAx/AyWLXFLArMQUqKh69fjDOm4hUUHVHtSxpXfNZPzg0tOGNDHhj7y3q9tRqDXyZT/ATUrIoyIHauuXJMQwC6e0wkPaLy3eW+/oUYUzQIOXA4imoZNLuXom/SoWX4yC5Il58xUr3WTVGAoAFTPdGSgkkrSKlWrLNDoQlXzIGqIBfsiBgeeDOYjh4xh9/2PBh/esbkQHxW50ZNqpfQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://open.spotify.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://open.spotify.com/*"
+      ],
+      "js": [
+        "net_hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://open.spotify.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Send Spotify playlist to mp3play",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

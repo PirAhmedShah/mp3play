@@ -44,9 +44,7 @@ from mp3play.metadata import MetadataExtractor
 from mp3play.models import (
     ActiveDownloadItem,
     AppConfig,
-    DEFAULT_DOWNLOAD_WORKERS,
     ImportProgress,
-    MAX_DOWNLOAD_WORKERS,
     PlayerMode,
     PlayerSnapshot,
     ViewMode,
@@ -202,7 +200,6 @@ class TestParallelImportSpeedupAndOrder(unittest.TestCase):
                 resolver=_MapResolver({url: tracks}),  # type: ignore[arg-type]
                 downloader=dl_par,  # type: ignore[arg-type]
                 cache_path=Path(td) / "par.sqlite3",
-                max_workers=4,
             )
             t1 = time.monotonic()
             res_par = imp_par.import_url(url)
@@ -211,9 +208,9 @@ class TestParallelImportSpeedupAndOrder(unittest.TestCase):
             self.assertEqual(res_seq.downloaded, 8)
             self.assertEqual(res_par.downloaded, 8)
             self.assertEqual(dl_seq.peak_active, 1)
-            self.assertGreaterEqual(dl_par.peak_active, 2)
-            self.assertLessEqual(dl_par.peak_active, 4)
-            # 4 workers over 8 uniform tasks should achieve >1.8x real speedup.
+            # Default auto mode spawns 1 worker per song (all 8 concurrent).
+            self.assertEqual(dl_par.peak_active, 8)
+            # Per-song workers over 8 uniform tasks should achieve strong real speedup.
             self.assertLess(
                 par_elapsed,
                 seq_elapsed * 0.55,
@@ -1074,26 +1071,23 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
             time.sleep(0.01)
         return predicate()
 
-    def test_config_download_workers_validation_clamping_and_roundtrip(self) -> None:
+    def test_config_legacy_download_workers_ignored_and_omitted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             xdg = XdgPaths(base_dir=Path(td) / "xdg")
             cm = ConfigManager(xdg)
-            self.assertEqual(cm.validate({}).download_workers, DEFAULT_DOWNLOAD_WORKERS)
-            self.assertEqual(cm.validate({"download_workers": 0}).download_workers, 1)
-            self.assertEqual(
-                cm.validate({"download_workers": 99}).download_workers,
-                MAX_DOWNLOAD_WORKERS,
+            xdg.config_dir.mkdir(parents=True, exist_ok=True)
+            xdg.config_file.write_text(
+                json.dumps({"theme": "nord", "download_workers": 16}),
+                encoding="utf-8",
             )
-            self.assertEqual(
-                cm.validate({"download_workers": True}).download_workers,
-                DEFAULT_DOWNLOAD_WORKERS,
-            )
-            cfg = AppConfig(download_workers=7)
-            cm.save(cfg)
             loaded = cm.load()
-            self.assertEqual(loaded.download_workers, 7)
+            self.assertEqual(loaded.theme, "nord")
+            self.assertFalse(hasattr(loaded, "download_workers"))
+            cm.save(loaded)
+            saved_data = json.loads(xdg.config_file.read_text(encoding="utf-8"))
+            self.assertNotIn("download_workers", saved_data)
 
-    def test_cli_jobs_flag_precedence_and_multi_url_import_urls(self) -> None:
+    def test_cli_removed_jobs_flag_and_multi_url_import_urls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             p_local1 = create_test_audio(root / "local1.mp3", duration_secs=0.5)
@@ -1101,27 +1095,24 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
             p_sp1 = create_test_audio(root / "sp1.mp3", duration_secs=0.5)
             p_sp2 = create_test_audio(root / "sp2.mp3", duration_secs=0.5)
             xdg = XdgPaths(base_dir=root / "xdg")
-            ConfigManager(xdg).save(AppConfig(download_workers=6))
 
-            # -j 0 rejected with exit code 2.
-            err_bad = io.StringIO()
-            rc_bad = cli_main(
-                ["-j", "0", "--list", str(p_local1)],
-                xdg_paths=xdg,
-                is_tty=False,
-                stream=io.StringIO(),
-                stderr=err_bad,
-            )
-            self.assertEqual(rc_bad, 2)
-            self.assertIn("--jobs", err_bad.getvalue())
+            # Removed worker flags (-j / --jobs / --download-workers) are rejected by argparse.
+            for bad_flag in ("-j", "--jobs", "--download-workers"):
+                err_bad = io.StringIO()
+                rc_bad = cli_main(
+                    [bad_flag, "4", "--list", str(p_local1)],
+                    xdg_paths=xdg,
+                    is_tty=False,
+                    stream=io.StringIO(),
+                    stderr=err_bad,
+                )
+                self.assertEqual(rc_bad, 2)
 
-            # Precedence: CLI -j > MP3PLAY_DOWNLOAD_WORKERS > config.download_workers > default.
-            captured_workers: list[int] = []
             batch_calls: list[list[str]] = []
             closed_count = [0]
 
             def fake_build(config, **kwargs):
-                captured_workers.append(kwargs["max_workers"])
+                self.assertNotIn("max_workers", kwargs)
 
                 class _FakeImp:
                     music_dir = str(root)
@@ -1144,19 +1135,15 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
             u1 = "https://open.spotify.com/track/T1"
             u2 = "https://open.spotify.com/track/T2"
             with mock.patch("mp3play.cli.build_importer", side_effect=fake_build):
-                # 1. Config value (6) when neither CLI nor env set.
-                with mock.patch.dict(os.environ, {}, clear=False):
-                    os.environ.pop("MP3PLAY_DOWNLOAD_WORKERS", None)
-                    out = io.StringIO()
-                    rc = cli_main(
-                        ["--list", str(p_local1), u1, str(p_local2), u2],
-                        xdg_paths=xdg,
-                        is_tty=False,
-                        stream=out,
-                        stderr=io.StringIO(),
-                    )
+                out = io.StringIO()
+                rc = cli_main(
+                    ["--list", str(p_local1), u1, str(p_local2), u2],
+                    xdg_paths=xdg,
+                    is_tty=False,
+                    stream=out,
+                    stderr=io.StringIO(),
+                )
                 self.assertEqual(rc, 0)
-                self.assertEqual(captured_workers[-1], 6)
                 self.assertEqual(batch_calls[-1], [u1, u2])
                 self.assertEqual(closed_count[0], 1)
                 # Exact interleaved CLI order: local1, sp1, local2, sp2.
@@ -1167,42 +1154,14 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
                 self.assertIn("local2", lines[2])
                 self.assertIn("sp2", lines[3])
 
-                # 2. Env overrides config (env=9).
-                with mock.patch.dict(os.environ, {"MP3PLAY_DOWNLOAD_WORKERS": "9"}):
-                    rc = cli_main(
-                        ["--list", u1],
-                        xdg_paths=xdg,
-                        is_tty=False,
-                        stream=io.StringIO(),
-                        stderr=io.StringIO(),
-                    )
-                self.assertEqual(rc, 0)
-                self.assertEqual(captured_workers[-1], 9)
+            # build_importer creates an auto 1-worker-per-song importer (max_workers=None).
+            imp_auto = build_importer(AppConfig(), music_dir=root)
+            try:
+                self.assertIsNone(imp_auto.max_workers)
+            finally:
+                imp_auto.close()
 
-                # 3. CLI -j overrides env, and > MAX clamps to MAX_DOWNLOAD_WORKERS.
-                with mock.patch.dict(os.environ, {"MP3PLAY_DOWNLOAD_WORKERS": "9"}):
-                    rc = cli_main(
-                        ["--list", "-j", "99", u1],
-                        xdg_paths=xdg,
-                        is_tty=False,
-                        stream=io.StringIO(),
-                        stderr=io.StringIO(),
-                    )
-                self.assertEqual(rc, 0)
-                self.assertEqual(captured_workers[-1], MAX_DOWNLOAD_WORKERS)
-
-            # build_importer itself also respects explicit > env > config > default.
-            with mock.patch.dict(os.environ, {"MP3PLAY_DOWNLOAD_WORKERS": "8"}):
-                imp_env = build_importer(AppConfig(download_workers=3), music_dir=root)
-                self.assertEqual(imp_env.max_workers, 8)
-                imp_exp = build_importer(
-                    AppConfig(download_workers=3), music_dir=root, max_workers=2
-                )
-                self.assertEqual(imp_exp.max_workers, 2)
-                imp_env.close()
-                imp_exp.close()
-
-    def test_spotify_workers_command_completion_status_and_app_multi_url(self) -> None:
+    def test_spotify_workers_command_removed_and_app_multi_url(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             t1 = create_test_audio(root / "init.mp3", duration_secs=0.5)
@@ -1221,35 +1180,21 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
                 mpris_enabled=False,
                 save_session_on_exit=False,
                 music_dir=root,
-                download_workers=5,
             )
             try:
-                self.assertEqual(app.download_workers, 5)
-                # Tab completion for `spotify workers`
                 reg = create_default_registry()
-                completed, matches = reg.complete(app, "spotify w")
-                self.assertEqual(completed, "spotify workers")
-                self.assertEqual(matches, ["workers"])
-                _, num_matches = reg.complete(app, "spotify workers ")
-                self.assertIn("4", num_matches)
-                self.assertIn("12", num_matches)
+                # workers / jobs commands and spotify workers subcommand are removed.
+                _, sub_matches = reg.complete(app, "spotify w")
+                self.assertEqual(sub_matches, [])
+                for bad_cmd in ("workers 4", "jobs 4", "spotify workers 4", "spotify jobs 4"):
+                    with self.assertRaises(ValueError):
+                        reg.execute(app, bad_cmd)
 
-                # Update workers via command, clamp > 12, reject 0, persist to config.
-                app.execute_command("spotify workers 8")
-                self.assertEqual(app.download_workers, 8)
-                self.assertEqual(ConfigManager(xdg).load().download_workers, 8)
-
-                app.execute_command("spotify jobs 99")
-                self.assertEqual(app.download_workers, MAX_DOWNLOAD_WORKERS)
-
-                with self.assertRaises(ValueError):
-                    reg.execute(app, "spotify workers 0")
-
-                # Status includes worker count.
+                # Status omits workers line.
                 app.execute_command("spotify status")
-                self.assertIn(f"workers    : {MAX_DOWNLOAD_WORKERS}", out_buf.getvalue())
+                self.assertNotIn("workers", out_buf.getvalue())
 
-                # Multi-URL add through app worker uses import_urls + passes max_workers + closes importer.
+                # Multi-URL add through app worker uses import_urls + closes importer.
                 seen: dict[str, object] = {}
 
                 class _FakeAppImporter:
@@ -1274,7 +1219,7 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
                         seen["closed"] = True
 
                 def fake_app_build(config, **kwargs):
-                    seen["max_workers"] = kwargs["max_workers"]
+                    seen["kwargs"] = dict(kwargs)
                     return _FakeAppImporter()
 
                 with mock.patch("mp3play.app.build_importer", side_effect=fake_app_build):
@@ -1284,7 +1229,7 @@ class TestCLIConfigAndAppWiring(unittest.TestCase):
                     self.assertTrue(self._pump_until(lambda: app.playlist.total == 3))
                     self.assertTrue(self._pump_until(lambda: seen.get("closed") is True))
 
-                self.assertEqual(seen["max_workers"], MAX_DOWNLOAD_WORKERS)
+                self.assertNotIn("max_workers", seen["kwargs"])  # type: ignore[operator]
                 self.assertEqual(
                     seen["urls"],
                     [
@@ -1377,7 +1322,9 @@ class TestLiveProgressReporting(unittest.TestCase):
                     pcts = [e.percent for e in events]
                     self.assertEqual(stages[0], "searching")
                     self.assertEqual(pcts[0], 2.0)
+                    self.assertIn("resolving", stages)
                     self.assertIn("downloading", stages)
+                    self.assertLess(stages.index("resolving"), stages.index("downloading"))
                     self.assertIn(expected_ff_stage, stages)
                     self.assertEqual(stages[-1], "done")
                     self.assertEqual(pcts[-1], 100.0)
@@ -1413,6 +1360,11 @@ class TestLiveProgressReporting(unittest.TestCase):
 
         tracker.emit("searching", 2.0, force=True)
         tracker.emit("searching", 5.0, force=True)
+        # Same-stage detail change emits even when percent stays unchanged.
+        tracker.emit("resolving", 10.0, detail="Fetching stream info…", force=True)
+        tracker.emit("resolving", 10.0, detail="Compiling YouTube JS solver…", force=False)
+        self.assertEqual(evts[-1].stage, "resolving")
+        self.assertEqual(evts[-1].detail, "Compiling YouTube JS solver…")
         # total_bytes
         tracker.handle_ytdlp_hook(
             {
@@ -1424,7 +1376,7 @@ class TestLiveProgressReporting(unittest.TestCase):
             }
         )
         self.assertEqual(evts[-1].stage, "downloading")
-        self.assertEqual(evts[-1].percent, 47.5)
+        self.assertEqual(evts[-1].percent, 56.0)
         self.assertEqual(evts[-1].downloaded_bytes, 500)
         self.assertEqual(evts[-1].total_bytes, 1000)
         self.assertEqual(evts[-1].speed_bps, 64000.0)
@@ -1437,29 +1389,34 @@ class TestLiveProgressReporting(unittest.TestCase):
         )
         self.assertEqual(len(evts), n_before)
 
-        # Throttling: tiny <2% increase within <0.10s is suppressed.
+        # Throttling: tiny <0.5% increase within <0.10s is suppressed, >=0.5% emits.
+        tracker.handle_ytdlp_hook(
+            {"status": "downloading", "downloaded_bytes": 502, "total_bytes": 1000}
+        )
+        self.assertEqual(len(evts), n_before)
         tracker.handle_ytdlp_hook(
             {"status": "downloading", "downloaded_bytes": 510, "total_bytes": 1000}
         )
-        self.assertEqual(len(evts), n_before)
+        self.assertEqual(len(evts), n_before + 1)
+        self.assertEqual(evts[-1].percent, 56.7)
 
         # total_bytes_estimate fallback
         tracker.handle_ytdlp_hook(
             {"status": "downloading", "downloaded_bytes": 750, "total_bytes_estimate": 1000}
         )
-        self.assertEqual(evts[-1].percent, 68.8)
+        self.assertEqual(evts[-1].percent, 73.0)
 
         # fragment_index / fragment_count fallback
         tracker.handle_ytdlp_hook(
             {"status": "downloading", "fragment_index": 9, "fragment_count": 10}
         )
-        self.assertEqual(evts[-1].percent, 81.5)
+        self.assertEqual(evts[-1].percent, 83.2)
 
         # ANSI-colored _percent_str fallback
         tracker.handle_ytdlp_hook(
             {"status": "downloading", "_percent_str": "\x1b[0;94m 96.0%\x1b[0m"}
         )
-        self.assertEqual(evts[-1].percent, 86.6)
+        self.assertEqual(evts[-1].percent, 87.3)
 
         # finished -> 90.0% (and duplicate 90.0% suppressed)
         tracker.handle_ytdlp_hook({"status": "finished", "total_bytes": 1000})
@@ -1497,7 +1454,7 @@ class TestLiveProgressReporting(unittest.TestCase):
                 dl.close()
         self.assertEqual(res.returncode, 0)
         self.assertEqual(len(res.stderr), 80000)
-        self.assertEqual([e.percent for e in cli_evts], [22.0, 56.0, 90.0])
+        self.assertEqual([e.percent for e in cli_evts], [35.6, 62.8, 90.0])
 
     def test_importer_live_overall_percent_monotonic_active_order_and_failures(self) -> None:
         """SpotifyImporter aggregates ordered active tracks, monotonic overall %, failures, and +N cap."""
@@ -1666,11 +1623,11 @@ class TestLiveProgressReporting(unittest.TestCase):
     def test_tui_spotify_working_panel_overall_bar_active_pct_and_sizes(self) -> None:
         """_dash_spotify_panel renders overall % bar, active track %/icons, and overflow cleanly."""
         active = (
-            ActiveDownloadItem("Artist One - Track Alpha", 68.4, "downloading"),
+            ActiveDownloadItem("Artist One - Track Alpha", 68.4, "downloading", speed_bps=1_500_000.0),
             ActiveDownloadItem("夜に駆ける - 日本語曲", 92.0, "converting"),
             ActiveDownloadItem("Artist Three - Finding Track", 2.0, "searching"),
             ActiveDownloadItem("Artist Four - Almost Done", 95.0, "tagging"),
-            ActiveDownloadItem("Artist Five - Extra Active", 15.0, "downloading"),
+            ActiveDownloadItem("Artist Five - Extra Active", 15.0, "resolving", detail="Compiling YouTube JS…"),
         )
         snap = PlayerSnapshot(
             mode=PlayerMode.SPOTIFY,
@@ -1706,12 +1663,16 @@ class TestLiveProgressReporting(unittest.TestCase):
             self.assertIn("44% · Esc cancel", wide)
             self.assertIn("Overall", wide)
             self.assertIn("44% est.", wide)
+            self.assertIn("Stages:", wide)
+            self.assertIn("1 resolve", wide)
+            self.assertIn("1.4 MB/s", wide)
             self.assertIn("Artist One - Track Alpha", wide)
             self.assertIn("68%", wide)
             self.assertIn("92%", wide)
             self.assertIn("↓", wide)
             self.assertIn("⚙", wide)
             self.assertIn("⌕", wide)
+            self.assertIn("⋯", wide)
 
             # Tight vertical height triggers overflow line `… +N more`.
             tight = strip_ansi("\n".join(renderer.render_dashboard_lines(snap, 80, 10)))

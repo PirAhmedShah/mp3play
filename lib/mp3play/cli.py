@@ -134,8 +134,6 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the ``argparse.ArgumentParser`` preserving 100% classic flags + utilities."""
     import argparse
 
-    from .models import DEFAULT_DOWNLOAD_WORKERS, MAX_DOWNLOAD_WORKERS
-
     ap = argparse.ArgumentParser(
         prog="mp3play",
         description="High-performance modal terminal audio player: a folder is a playlist.",
@@ -268,17 +266,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="resolve Spotify links using only existing files in --music-dir; do not download",
     )
     ap.add_argument(
-        "-j",
-        "--jobs",
-        "--download-workers",
-        dest="download_workers",
-        type=int,
-        default=None,
-        metavar="N",
-        help=(
-            f"parallel track downloads for Spotify imports "
-            f"(1-{MAX_DOWNLOAD_WORKERS}, default: {DEFAULT_DOWNLOAD_WORKERS} or config download_workers)"
-        ),
+        "--tui-import",
+        action="store_true",
+        help="open the TUI immediately and download/import Spotify links or .mp3play.json tracklists inside the TUI",
     )
     ap.add_argument(
         "--download-format",
@@ -340,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--save-config",
         dest="save_auth",
         action="store_true",
-        help="persist provided --download-format, --download-quality, -j workers, or YouTube/Spotify auth flags to config",
+        help="persist provided --download-format, --download-quality, or YouTube/Spotify auth flags to config",
     )
     ap.add_argument(
         "--auth-clear",
@@ -454,8 +444,6 @@ def _print_auth_status(config: Any, xdg_paths: XdgPaths, out: TextIO) -> None:
     else:
         sp_label = "public embed (unauthenticated)"
 
-    workers = _resolve_download_workers(None, config)
-    worker_note = " (high; may trigger YouTube bot check)" if workers > 8 else ""
     fmt = str(getattr(config, "download_format", "opus") or "opus").strip().lower() or "opus"
     qual = str(getattr(config, "download_quality", "320") or "320").strip()
     if fmt == "flac":
@@ -470,28 +458,7 @@ def _print_auth_status(config: Any, xdg_paths: XdgPaths, out: TextIO) -> None:
     print(f"  youtube    : {yt_label}", file=out)
     print(f"  spotify    : {sp_label}", file=out)
     print(f"  format     : {fmt_label}", file=out)
-    print(f"  workers    : {workers}{worker_note}", file=out)
     print(f"  config     : {xdg_paths.config_file}", file=out)
-
-
-def _resolve_download_workers(cli_workers: int | None, config: Any) -> int:
-    """Resolve download concurrency: CLI -> MP3PLAY_DOWNLOAD_WORKERS -> config -> default."""
-    from .models import DEFAULT_DOWNLOAD_WORKERS, MAX_DOWNLOAD_WORKERS
-
-    if cli_workers is not None:
-        return max(1, min(MAX_DOWNLOAD_WORKERS, int(cli_workers)))
-    raw_env = os.environ.get("MP3PLAY_DOWNLOAD_WORKERS", "").strip()
-    if raw_env:
-        try:
-            env_val = int(raw_env)
-        except ValueError:
-            env_val = 0
-        if env_val >= 1:
-            return min(MAX_DOWNLOAD_WORKERS, env_val)
-    cfg_val = getattr(config, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
-    if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val >= 1:
-        return min(MAX_DOWNLOAD_WORKERS, cfg_val)
-    return DEFAULT_DOWNLOAD_WORKERS
 
 
 def _build_importer_compat(
@@ -501,40 +468,51 @@ def _build_importer_compat(
     music_dir: str | None,
     download_missing: bool,
     supported_exts: tuple[str, ...],
-    max_workers: int,
 ) -> Any:
-    import inspect
-
-    kwargs: dict[str, Any] = {
-        "xdg_cache_dir": xdg_cache_dir,
-        "music_dir": music_dir,
-        "download_missing": download_missing,
-        "supported_exts": supported_exts,
-    }
-    try:
-        sig = inspect.signature(build_importer)
-        params = sig.parameters
-        accepts_max_workers = "max_workers" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-    except (TypeError, ValueError):
-        accepts_max_workers = True
-    if accepts_max_workers:
-        try:
-            return build_importer(config, max_workers=max_workers, **kwargs)
-        except TypeError as exc:
-            if "max_workers" not in str(exc):
-                raise
-    return build_importer(config, **kwargs)
+    return build_importer(
+        config,
+        xdg_cache_dir=xdg_cache_dir,
+        music_dir=music_dir,
+        download_missing=download_missing,
+        supported_exts=supported_exts,
+    )
 
 
 _CLI_STAGE_ICONS: dict[str, str] = {
     "searching": "⌕",
+    "resolving": "⋯",
     "downloading": "↓",
     "converting": "⚙",
     "tagging": "⚙",
     "done": "✔",
 }
+_CLI_EIGHTH_BLOCKS: tuple[str, ...] = (" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█")
+
+
+def _render_cli_bar(pct: float, bar_w: int) -> str:
+    w = max(4, bar_w)
+    total_eighths = int(round((_clamp_percent(pct) / 100.0) * w * 8))
+    full = min(w, total_eighths // 8)
+    rem = 0 if full >= w else (total_eighths % 8)
+    empty = max(0, w - full - (1 if rem > 0 else 0))
+    mid = _CLI_EIGHTH_BLOCKS[rem] if rem > 0 else ""
+    return ("█" * full) + mid + ("░" * empty)
+
+
+def _format_cli_speed(bps: float | None) -> str:
+    if bps is None:
+        return ""
+    try:
+        v = float(bps)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(v) or v <= 0.0:
+        return ""
+    if v >= 1_048_576.0:
+        return f"{v / 1_048_576.0:.1f} MB/s"
+    if v >= 1024.0:
+        return f"{v / 1024.0:.0f} KB/s"
+    return f"{int(v)} B/s"
 
 
 def _clamp_percent(val: Any) -> float:
@@ -595,7 +573,7 @@ class _CliDownloadProgressDisplay:
         self._last_render_at: float = 0.0
         self._last_phase: str = ""
         self._last_completed: int = -1
-        self._last_active_labels: tuple[str, ...] = ()
+        self._last_active_sig: tuple[tuple[str, str, str], ...] = ()
         self._last_printed_pct: float = -100.0
         self._last_plain_line: str = ""
 
@@ -662,8 +640,7 @@ class _CliDownloadProgressDisplay:
             pct = _clamp_percent(progress.overall_percent)
             pct_i = int(round(pct))
             bar_w = 20 if cols >= 72 else (12 if cols >= 52 else 8)
-            filled = int(round((pct / 100.0) * bar_w))
-            bar = ("█" * filled) + ("░" * (bar_w - filled))
+            bar = _render_cli_bar(pct, bar_w)
             active_n = len(progress.active)
             extra = f" · {progress.existing} local" if progress.existing > 0 else ""
             header = (
@@ -682,7 +659,14 @@ class _CliDownloadProgressDisplay:
             for item in visible:
                 icon = _CLI_STAGE_ICONS.get(item.stage, "↓")
                 item_pct = int(round(_clamp_percent(item.percent)))
-                suffix = f" {item_pct:3d}% ({item.stage})"
+                sp_txt = _format_cli_speed(getattr(item, "speed_bps", None))
+                det_txt = str(getattr(item, "detail", "") or "").strip()
+                if sp_txt:
+                    suffix = f" {item_pct:3d}% ({item.stage} · {sp_txt})"
+                elif det_txt and not det_txt.endswith("%"):
+                    suffix = f" {item_pct:3d}% ({item.stage}: {det_txt})"
+                else:
+                    suffix = f" {item_pct:3d}% ({item.stage})"
                 label_w = max(8, max_line - 4 - len(suffix))
                 label_fit = _truncate_cli_text(item.label, label_w)
                 pad = " " * max(0, label_w - cell_width(label_fit))
@@ -719,10 +703,13 @@ class _CliDownloadProgressDisplay:
         now = time.monotonic()
         with self._lock:
             self._received_structured = True
-            active_labels = tuple(item.label for item in progress.active)
+            active_sig = tuple(
+                (item.label, item.stage, str(getattr(item, "detail", "") or ""))
+                for item in progress.active
+            )
             phase_changed = progress.phase != self._last_phase
             completed_changed = progress.completed != self._last_completed
-            active_changed = active_labels != self._last_active_labels
+            active_changed = active_sig != self._last_active_sig
             is_done = progress.phase == "done"
             pct = _clamp_percent(progress.overall_percent)
 
@@ -740,7 +727,7 @@ class _CliDownloadProgressDisplay:
                 self._last_render_at = now
                 self._last_phase = progress.phase
                 self._last_completed = progress.completed
-                self._last_active_labels = active_labels
+                self._last_active_sig = active_sig
                 self._last_printed_pct = pct
                 return
 
@@ -758,7 +745,7 @@ class _CliDownloadProgressDisplay:
             self._last_render_at = now
             self._last_phase = progress.phase
             self._last_completed = progress.completed
-            self._last_active_labels = active_labels
+            self._last_active_sig = active_sig
             self._last_printed_pct = pct
             self._last_plain_line = line
 
@@ -920,6 +907,22 @@ def _resolve_failed_downloads_interactive(
     return current, False
 
 
+def _is_import_source(raw: str) -> bool:
+    """Return True if ``raw`` is a Spotify URL/URI or a local ``.mp3play.json`` tracklist."""
+    low = raw.strip().strip("\"'").lower()
+    if "spotify" in low:
+        from .spotify import is_spotify_url
+
+        if is_spotify_url(raw):
+            return True
+    if low.endswith(".json"):
+        from .tracklist import is_tracklist_file
+
+        if is_tracklist_file(raw):
+            return True
+    return False
+
+
 def _collect_with_spotify(
     raw_paths: Sequence[str | os.PathLike[str]],
     *,
@@ -929,7 +932,6 @@ def _collect_with_spotify(
     xdg_paths: XdgPaths,
     music_dir: str | None,
     download_missing: bool,
-    download_workers: int = 4,
     warn_cb: Any,
     progress_cb: Any,
     status_cb: Any = None,
@@ -937,13 +939,16 @@ def _collect_with_spotify(
     prompt_stream: TextIO | None = None,
     input_fn: Any = None,
 ) -> list[str]:
-    """Collect local paths while expanding Spotify links in argument order."""
+    """Collect local paths while expanding Spotify links & tracklists in argument order."""
     from .playlist import collect_paths
 
-    # Fast negative check: every valid Spotify URL/URI contains "spotify"
+    # Fast negative check: Spotify URLs/URIs contain "spotify"; tracklists end with ".json"
     str_paths = [os.fspath(p) for p in raw_paths]
-    has_spotify_candidate = any("spotify" in s.lower() for s in str_paths)
-    if not has_spotify_candidate:
+    has_import_candidate = any(
+        ("spotify" in s.lower()) or s.strip().strip("\"'").lower().endswith(".json")
+        for s in str_paths
+    )
+    if not has_import_candidate:
         return collect_paths(
             str_paths,
             recursive=recursive,
@@ -951,12 +956,10 @@ def _collect_with_spotify(
             warn_cb=warn_cb,
         )
 
-    from .spotify import is_spotify_url
-
     spotify_indices: list[tuple[int, str]] = [
         (idx, raw_s)
         for idx, raw_s in enumerate(str_paths)
-        if is_spotify_url(raw_s)
+        if _is_import_source(raw_s)
     ]
     if not spotify_indices:
         return collect_paths(
@@ -972,7 +975,6 @@ def _collect_with_spotify(
         music_dir=music_dir,
         download_missing=download_missing,
         supported_exts=tuple(exts),
-        max_workers=download_workers,
     )
     collected: list[str] = []
     local_seen: set[str] = set()
@@ -1136,17 +1138,6 @@ def main(
     if args.speed is not None and not (0.25 <= args.speed <= 4.0):
         args.speed = max(0.25, min(4.0, args.speed))
 
-    if args.download_workers is not None:
-        from .models import MAX_DOWNLOAD_WORKERS
-
-        if args.download_workers < 1:
-            print(
-                f"mp3play: invalid --jobs/--download-workers '{args.download_workers}' (must be >= 1)",
-                file=err,
-            )
-            return 2
-        args.download_workers = min(MAX_DOWNLOAD_WORKERS, args.download_workers)
-
     if args.download_format is not None:
         from .models import DOWNLOAD_FORMATS
 
@@ -1274,10 +1265,6 @@ def main(
         if args.save_auth:
             auth_mutated = True
 
-    if args.save_auth and args.download_workers is not None:
-        config.download_workers = args.download_workers
-        auth_mutated = True
-
     if auth_mutated:
         cfg_mgr.save(config)
 
@@ -1287,11 +1274,10 @@ def main(
         _print_auth_status(config, paths_obj, out)
         return 0
 
-    resolved_workers = _resolve_download_workers(args.download_workers, config)
-
     resumed_session: Any = None
     initial_track_index = 0
     initial_position_ns = 0
+    initial_spotify_import: list[str] = []
 
     # Resolve input paths (either from CLI arguments or --resume session)
     collected_paths: list[str]
@@ -1319,38 +1305,59 @@ def main(
         if not args.paths:
             print("mp3play: error: the following arguments are required: paths (or pass --resume)", file=err)
             return 2
-        cli_progress_display = _CliDownloadProgressDisplay(
-            err,
-            is_tty=False if is_tty is False else None,
-        )
-        interactive_failures = (
-            is_tty is not False
-            and not args.list
-            and not args.export
-            and not args.info
-            and _stdin_is_tty()
-        )
-        try:
-            collected_paths = _collect_with_spotify(
-                args.paths,
-                recursive=args.recursive,
-                exts=config.supported_exts,
-                config=config,
-                xdg_paths=paths_obj,
-                music_dir=args.music_dir,
-                download_missing=not bool(args.no_download),
-                download_workers=resolved_workers,
-                warn_cb=cli_progress_display.warn,
-                progress_cb=cli_progress_display.on_message,
-                status_cb=cli_progress_display.on_status,
-                interactive_failures=interactive_failures,
-                prompt_stream=err,
+        if args.tui_import and not args.list and not args.export and not args.info:
+            from .playlist import collect_paths
+
+            local_args: list[str] = []
+            for raw_arg in args.paths:
+                if _is_import_source(raw_arg):
+                    initial_spotify_import.append(raw_arg)
+                else:
+                    local_args.append(raw_arg)
+            if local_args:
+                collected_paths = collect_paths(
+                    local_args,
+                    recursive=args.recursive,
+                    exts=config.supported_exts,
+                    warn_cb=lambda m: print(m, file=err),
+                )
+            else:
+                collected_paths = []
+            if not collected_paths and not initial_spotify_import:
+                print("mp3play: no audio files found", file=err)
+                return 1
+        else:
+            cli_progress_display = _CliDownloadProgressDisplay(
+                err,
+                is_tty=False if is_tty is False else None,
             )
-        finally:
-            cli_progress_display.finish()
-        if not collected_paths:
-            print("mp3play: no audio files found", file=err)
-            return 1
+            interactive_failures = (
+                is_tty is not False
+                and not args.list
+                and not args.export
+                and not args.info
+                and _stdin_is_tty()
+            )
+            try:
+                collected_paths = _collect_with_spotify(
+                    args.paths,
+                    recursive=args.recursive,
+                    exts=config.supported_exts,
+                    config=config,
+                    xdg_paths=paths_obj,
+                    music_dir=args.music_dir,
+                    download_missing=not bool(args.no_download),
+                    warn_cb=cli_progress_display.warn,
+                    progress_cb=cli_progress_display.on_message,
+                    status_cb=cli_progress_display.on_status,
+                    interactive_failures=interactive_failures,
+                    prompt_stream=err,
+                )
+            finally:
+                cli_progress_display.finish()
+            if not collected_paths:
+                print("mp3play: no audio files found", file=err)
+                return 1
 
     from .models import RepeatMode, Track
 
@@ -1467,7 +1474,7 @@ def main(
     view_mode: ViewMode | None = None
     if args.compact:
         view_mode = ViewMode.COMPACT
-    elif args.dashboard:
+    elif args.dashboard or initial_spotify_import:
         view_mode = ViewMode.DASHBOARD
 
     viz_style: VisualizerStyle | None = None
@@ -1499,7 +1506,7 @@ def main(
         initial_position_ns=initial_position_ns,
         music_dir=args.music_dir,
         spotify_download_missing=not bool(args.no_download),
-        download_workers=resolved_workers,
+        initial_spotify_import=initial_spotify_import or None,
     )
     # Preserve shuffle flag state when CLI -s / resumed shuffle was enabled
     if shuffle_flag:

@@ -529,14 +529,14 @@ class TestDownloaderOptParityAndStreaming(unittest.TestCase):
         tracker = _TrackProgressTracker(tr, events.append)
         tracker.handle_ytdlp_hook({"status": "downloading", "downloaded_bytes": 500, "total_bytes": 1000})
         self.assertEqual(len(events), 1)
-        self.assertEqual(events[0].percent, 47.5)
-        self.assertEqual(events[0].detail, "48%")
+        self.assertEqual(events[0].percent, 56.0)
+        self.assertEqual(events[0].detail, "56%")
         # Non-percentage CLI lines are ignored cleanly
         tracker.handle_cli_line("[info] Extracting URL")
         self.assertEqual(len(events), 1)
         tracker.handle_cli_line("\x1b[0;94m[download]\x1b[0m  80.0% of 5.00MiB")
         self.assertEqual(len(events), 2)
-        self.assertEqual(events[1].percent, 73.0)
+        self.assertEqual(events[1].percent, 76.4)
 
         frac, dl_b, tot_b = _extract_ytdlp_progress_fraction(
             {"downloaded_bytes": 250, "total_bytes": 1000}
@@ -544,11 +544,22 @@ class TestDownloaderOptParityAndStreaming(unittest.TestCase):
         self.assertEqual((frac, dl_b, tot_b), (0.25, 250, 1000))
 
         cands = _parse_search_entries(
-            {"entries": [{"id": "abc", "title": "Song", "channel": "Chan", "duration": 120}]},
+            {
+                "entries": [
+                    {
+                        "id": "abc",
+                        "title": "Song",
+                        "channel": "Chan",
+                        "duration": 120,
+                        "view_count": 4_200_000,
+                    }
+                ]
+            },
             "ytsearch5",
         )
         self.assertEqual(len(cands), 1)
         self.assertEqual(cands[0].url, "https://www.youtube.com/watch?v=abc")
+        self.assertEqual(cands[0].view_count, 4_200_000)
 
     def test_fast_ffmpeg_encoder_flags_and_format_selectors(self) -> None:
         """Fast codec compression flags and native stream selectors are emitted cleanly."""
@@ -1272,11 +1283,26 @@ class TestHighWorkerMemorySafety(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            imp32 = build_importer(AppConfig(), music_dir=root, max_workers=32)
+            imp_auto = build_importer(AppConfig(), music_dir=root)
             try:
-                self.assertEqual(imp32.downloader.concurrent_fragments, 1)
+                self.assertIsNone(imp_auto.max_workers)
             finally:
-                imp32.close()
+                imp_auto.close()
+
+            # Unauthenticated workers ALSO share 1 slim YoutubeDL RequestDirector + 1 cookiejar + <=6 IEs.
+            with TrackDownloader(root, use_python_api=True) as dl_unauth:
+                def _inspect_unauth(_i: int) -> tuple[int, int, int]:
+                    st = dl_unauth._get_ydl_state()
+                    res = (id(st.ydl.cookiejar), id(st.ydl._request_director), len(st.ydl._ies))
+                    dl_unauth.release_thread_ydl()
+                    return res
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    unauth_info = list(pool.map(_inspect_unauth, range(8)))
+                self.assertEqual(len({c for c, _, _ in unauth_info}), 1)
+                self.assertEqual(len({r for _, r, _ in unauth_info}), 1)
+                self.assertTrue(all(n <= 6 for _, _, n in unauth_info))
+                self.assertEqual(dl_unauth._ydl_instances, [])
 
             cookie_file = root / "cookies.txt"
             cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
@@ -1297,14 +1323,15 @@ class TestHighWorkerMemorySafety(unittest.TestCase):
                 with TrackDownloader(
                     root, cookies_file=str(cookie_file), use_python_api=True
                 ) as dl:
-                    def _get_jar(_i: int) -> int:
+                    def _get_jar(_i: int) -> tuple[int, int]:
                         st = dl._get_ydl_state()
-                        return id(st.ydl.cookiejar)
+                        return id(st.ydl.cookiejar), id(st.ydl._request_director)
 
                     with ThreadPoolExecutor(max_workers=8) as pool:
-                        jar_ids = list(pool.map(_get_jar, range(8)))
+                        auth_info = list(pool.map(_get_jar, range(8)))
 
-            self.assertEqual(len(set(jar_ids)), 1, "all worker threads must share 1 cookiejar")
+            self.assertEqual(len({j for j, _ in auth_info}), 1, "all worker threads must share 1 cookiejar")
+            self.assertEqual(len({r for _, r in auth_info}), 1, "all worker threads must share 1 request director")
             self.assertEqual(load_calls, 1)
 
     def test_subproc_sem_cancellation_on_remux_and_ffprobe(self) -> None:
@@ -1327,6 +1354,617 @@ class TestHighWorkerMemorySafety(unittest.TestCase):
                 finally:
                     for _ in range(cap):
                         dl._subproc_sem.release()
+
+
+class TestStreamingPipelineAndFastYouTube(unittest.TestCase):
+    """Verify direct InnerTube search, shared ytcfg cache, fast-path fallback, and 3-stage pipeline."""
+
+    def test_innertube_search_parser_and_direct_session_fallback(self) -> None:
+        from mp3play.downloader import (
+            _parse_duration_text,
+            _parse_innertube_search_response,
+            _parse_search_limit,
+        )
+
+        self.assertEqual(_parse_duration_text("4:08"), 248.0)
+        self.assertEqual(_parse_duration_text("1:02:05"), 3725.0)
+        self.assertEqual(_parse_duration_text("0:30"), 30.0)
+        self.assertEqual(_parse_duration_text("LIVE"), 0.0)
+        self.assertEqual(_parse_search_limit("ytsearch5"), 5)
+        self.assertEqual(_parse_search_limit("ytsearch3"), 3)
+        self.assertEqual(_parse_search_limit("ytsearch99"), 25)
+
+        sample_json = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {"videoRenderer": {"videoId": "", "title": {"simpleText": "No ID"}}},
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "vidA",
+                                                    "title": {"runs": [{"text": "Artist - "}, {"text": "Song A"}]},
+                                                    "ownerText": {"runs": [{"text": "Artist - Topic"}]},
+                                                    "lengthText": {"simpleText": "3:20"},
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "vidB",
+                                                    "title": {"simpleText": "Song B"},
+                                                    "longBylineText": {"runs": [{"text": "Band B"}]},
+                                                    "lengthText": {"runs": [{"text": "1:01:02"}]},
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "vidC",
+                                                    "title": {"simpleText": "Song C"},
+                                                    "ownerText": {"simpleText": "Band C"},
+                                                    "lengthText": {"simpleText": "2:00"},
+                                                }
+                                            },
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        parsed = _parse_innertube_search_response(sample_json, "ytsearch5", limit=2)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0].url, "https://www.youtube.com/watch?v=vidA")
+        self.assertEqual(parsed[0].title, "Artist - Song A")
+        self.assertEqual(parsed[0].uploader, "Artist - Topic")
+        self.assertEqual(parsed[0].duration_secs, 200.0)
+        self.assertEqual(parsed[1].url, "https://www.youtube.com/watch?v=vidB")
+        self.assertEqual(parsed[1].uploader, "Band B")
+        self.assertEqual(parsed[1].duration_secs, 3662.0)
+
+        # Direct session POST, 429 raises transient DownloadError, 400 falls back to yt-dlp
+        with tempfile.TemporaryDirectory() as td:
+            tr = SpotifyTrack("it1", "Song A", ("Artist",), duration_ms=200_000)
+            posts: list[dict[str, Any]] = []
+
+            class _FakeResp:
+                def __init__(self, status_code: int, payload: Any) -> None:
+                    self.status_code = status_code
+                    self._payload = payload
+
+                def json(self) -> Any:
+                    return self._payload
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return None
+
+            responses = [
+                _FakeResp(200, sample_json),
+                _FakeResp(429, {}),
+                _FakeResp(400, {}),
+            ]
+
+            class _FakeSess:
+                def post(self, url, *, json=None, headers=None, timeout=None):
+                    posts.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+                    return responses.pop(0)
+
+                def close(self) -> None:
+                    return
+
+            with TrackDownloader(td, use_python_api=True) as dl:
+                dl._search_session = _FakeSess()
+                # 1) Happy path
+                res = dl._search_youtube_innertube(tr, "ytsearch2")
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(len(res), 2)
+                self.assertEqual(posts[0]["json"]["query"], "Artist - Song A")
+                self.assertNotIn("Cookie", posts[0]["headers"])
+                # 2) HTTP 429 raises transient DownloadError (not swallowed as fallback)
+                with self.assertRaises(DownloadError) as ctx429:
+                    dl._search_youtube_innertube(tr, "ytsearch2")
+                self.assertEqual(classify_download_error(ctx429.exception).category, "rate_limited")
+                # 3) HTTP 400 returns None -> _search_api falls back to _search_api_ytdlp
+                fallback_cand = SearchCandidate(
+                    "https://www.youtube.com/watch?v=fb1", "Artist - Song A", "Artist", 200.0, "ytsearch5"
+                )
+                with mock.patch.object(dl, "_search_api_ytdlp", return_value=[fallback_cand]) as fb_mock:
+                    got = dl._search_api(tr, "ytsearch5")
+                self.assertEqual(got, [fallback_cand])
+                self.assertEqual(fb_mock.call_count, 1)
+
+    def test_shared_ytcfg_cache_single_flight_deepcopy_and_fast_fallback(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import copy
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) _fast_extractor_args with and without cookies
+            with TrackDownloader(root, use_python_api=True) as dl_no_auth:
+                args_no_auth = dl_no_auth._fast_extractor_args()
+                self.assertEqual(args_no_auth["youtubetab"], {"skip": ["webpage"]})
+                self.assertEqual(args_no_auth["youtube"]["player_skip"], ["webpage", "initial_data"])
+                self.assertEqual(args_no_auth["youtube"]["skip"], ["hls", "dash", "translated_subs"])
+                self.assertNotIn("player_client", args_no_auth["youtube"])
+
+            cookie_file = root / "cookies.txt"
+            cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            with TrackDownloader(root, cookies_file=str(cookie_file), use_python_api=True) as dl:
+                args_auth = dl._fast_extractor_args()
+                self.assertEqual(args_auth["youtube"]["player_client"], ["tv_downgraded"])
+
+                # 2) Single-flight _install_shared_ytcfg_cache across 16 threads + deepcopy + web_embedded skip
+                upstream_calls: list[tuple[str, str]] = []
+                upstream_lock = threading.Lock()
+
+                class _FakeYtIE:
+                    is_authenticated = True
+
+                    def _download_ytcfg(self, client: str, video_id: str) -> dict[str, Any]:
+                        with upstream_lock:
+                            upstream_calls.append((client, video_id))
+                        time.sleep(0.03)
+                        return {"PLAYER_JS_URL": f"/player/{client}.js", "nested": {"k": 1}}
+
+                class _FakeYdlHolder:
+                    def __init__(self, ie: _FakeYtIE) -> None:
+                        self._ie = ie
+
+                    def get_info_extractor(self, key: str) -> Any:
+                        return self._ie if key == "Youtube" else None
+
+                ies = [_FakeYtIE() for _ in range(16)]
+                for ie in ies:
+                    dl._install_shared_ytcfg_cache(_FakeYdlHolder(ie))
+
+                barrier = threading.Barrier(16)
+
+                def _call_tv(i: int) -> dict[str, Any]:
+                    barrier.wait(timeout=5.0)
+                    d = ies[i]._download_ytcfg("tv_downgraded", f"vid{i}")
+                    d["nested"]["mutated_by"] = i
+                    return d
+
+                with ThreadPoolExecutor(max_workers=16) as pool:
+                    cfgs = list(pool.map(_call_tv, range(16)))
+
+                self.assertEqual(len(upstream_calls), 1, "tv_downgraded ytcfg must be fetched once")
+                # Deepcopy isolation: no thread's mutation leaks into another thread's dict
+                for i, cfg in enumerate(cfgs):
+                    self.assertEqual(cfg["nested"]["mutated_by"], i)
+                    self.assertEqual(cfg["PLAYER_JS_URL"], "/player/tv_downgraded.js")
+
+                # web_embedded is never cached (URL depends on video_id)
+                ies[0]._download_ytcfg("web_embedded", "vidA")
+                ies[1]._download_ytcfg("web_embedded", "vidB")
+                self.assertEqual(
+                    sum(1 for c, _ in upstream_calls if c == "web_embedded"),
+                    2,
+                )
+
+                # 3) Pre-download duration validation + automatic fast-path fallback
+                work_td = root / "work"
+                work_td.mkdir()
+                tr = SpotifyTrack("v1", "Song", ("Artist",), duration_ms=200_000)
+                cand_yt = SearchCandidate(
+                    "https://www.youtube.com/watch?v=abc12345678", "Artist - Song", "Artist", 200.0, "ytsearch5"
+                )
+
+                # Case A: duration mismatch rejected BEFORE process_ie_result(download=True)
+                process_called = [False]
+
+                class _TwoPhaseRejectYdl:
+                    def __init__(self) -> None:
+                        self.params = {"extractor_args": copy.deepcopy(dl._fast_extractor_args())}
+
+                    def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                        self.assert_not_dl = download
+                        return {"duration": 30, "ext": "webm", "acodec": "opus"}
+
+                    def process_ie_result(self, info: dict[str, Any], download: bool = True) -> dict[str, Any]:
+                        process_called[0] = True
+                        return info
+
+                fake_state = dl._get_ydl_state()
+                with (
+                    mock.patch("mp3play.downloader._is_real_ytdlp_cls", return_value=True),
+                    mock.patch.object(dl, "_get_ydl_state", return_value=SimpleNamespace(
+                        ydl=_TwoPhaseRejectYdl(),
+                        opts={},
+                        logger=fake_state.logger,
+                        cancel_cb=None,
+                        progress_cb=None,
+                        gen=fake_state.gen,
+                    )),
+                ):
+                    with self.assertRaises(DownloadError) as ctx_dur:
+                        dl._download_raw_api_with_meta(cand_yt, str(work_td), track=tr)
+                self.assertEqual(ctx_dur.exception.category, "duration_mismatch")
+                self.assertFalse(process_called[0], "process_ie_result must NOT download mismatched audio")
+
+                # Case B: fast-path fails with "No player URL available" -> falls back clearing youtube extractor_args and restores it
+                seen_yt_args: list[Any] = []
+
+                class _FallbackYdl:
+                    def __init__(self) -> None:
+                        self.params = {"extractor_args": copy.deepcopy(dl._fast_extractor_args())}
+
+                    def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                        seen_yt_args.append(copy.deepcopy(self.params["extractor_args"].get("youtube")))
+                        if "youtube" in self.params["extractor_args"]:
+                            raise RuntimeError("ERROR: [youtube] abc: No player URL available")
+                        return {"duration": 201, "ext": "webm", "acodec": "opus"}
+
+                    def process_ie_result(self, info: dict[str, Any], download: bool = True) -> dict[str, Any]:
+                        out_f = work_td / "source.webm"
+                        out_f.write_bytes(b"opus-bytes")
+                        return {
+                            "duration": 201,
+                            "ext": "webm",
+                            "acodec": "opus",
+                            "requested_downloads": [{"filepath": str(out_f), "acodec": "opus"}],
+                        }
+
+                fb_ydl = _FallbackYdl()
+                with (
+                    mock.patch("mp3play.downloader._is_real_ytdlp_cls", return_value=True),
+                    mock.patch.object(dl, "_get_ydl_state", return_value=SimpleNamespace(
+                        ydl=fb_ydl,
+                        opts=fb_ydl.params,
+                        logger=fake_state.logger,
+                        cancel_cb=None,
+                        progress_cb=None,
+                        gen=fake_state.gen,
+                    )),
+                ):
+                    raw_p, acodec, verified = dl._download_raw_api_with_meta(cand_yt, str(work_td), track=tr)
+                self.assertTrue(Path(raw_p).is_file())
+                self.assertEqual(acodec, "opus")
+                self.assertTrue(verified)
+                self.assertEqual(len(seen_yt_args), 2)
+                self.assertIsNotNone(seen_yt_args[0])
+                self.assertIsNone(seen_yt_args[1])
+                # Restored in finally
+                self.assertIn("youtube", fb_ydl.params["extractor_args"])
+
+                # 4) Smart ffprobe skip: skipped for YouTube when verified_info_duration=True, STILL runs for SoundCloud
+                with mock.patch.object(dl, "_probe_audio_duration", return_value=200.0) as probe_mock:
+                    dl._validate_downloaded_file(raw_p, tr, cand_yt, verified_info_duration=True)
+                    self.assertEqual(probe_mock.call_count, 0)
+                    cand_sc = SearchCandidate(
+                        "https://soundcloud.com/artist/song", "Artist - Song", "Artist", 200.0, "scsearch3"
+                    )
+                    dl._validate_downloaded_file(raw_p, tr, cand_sc, verified_info_duration=True)
+                    self.assertEqual(probe_mock.call_count, 1)
+
+    def test_three_stage_streaming_pipeline_overlap_fallback_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Music"
+            root.mkdir()
+            tracks = [
+                SpotifyTrack(f"p{i}", f"Pipe Track {i}", (f"Artist {i}",), duration_ms=180_000)
+                for i in range(8)
+            ]
+            # Include duplicate track to verify dedup + exact order preservation.
+            playlist = tracks + [tracks[0]]
+
+            overlap_lock = threading.Lock()
+            active_dl = 0
+            active_ff = 0
+            saw_dl_ff_overlap = False
+            fail_first_t0_ff = [True]
+
+            def fake_search(track: SpotifyTrack, source_prefix: str, *, cancel_cb=None):
+                if cancel_cb and cancel_cb():
+                    raise DownloadCancelledError("cancelled")
+                time.sleep(0.01)
+                return [
+                    SearchCandidate(
+                        f"https://www.youtube.com/watch?v={track.spotify_id}_a",
+                        f"{track.artist} - {track.title} (Official Audio)",
+                        f"{track.artist} - Topic",
+                        180.0,
+                        source_prefix,
+                    ),
+                    SearchCandidate(
+                        f"https://www.youtube.com/watch?v={track.spotify_id}_b",
+                        f"{track.artist} - {track.title}",
+                        track.artist,
+                        180.0,
+                        source_prefix,
+                    ),
+                ]
+
+            def fake_raw_api(cand: SearchCandidate, tempdir: str, *, track=None, cancel_cb=None, tracker=None):
+                nonlocal active_dl, saw_dl_ff_overlap
+                if cancel_cb and cancel_cb():
+                    raise DownloadCancelledError("cancelled")
+                with overlap_lock:
+                    active_dl += 1
+                    if active_ff > 0:
+                        saw_dl_ff_overlap = True
+                try:
+                    time.sleep(0.03)
+                    raw = Path(tempdir) / "source.webm"
+                    raw.write_bytes(cand.url.encode("utf-8"))
+                    return str(raw), "opus", True
+                finally:
+                    with overlap_lock:
+                        active_dl -= 1
+
+            def fake_ffmpeg_runner(cmd: list[str], _timeout: float):
+                nonlocal active_ff, saw_dl_ff_overlap
+                with overlap_lock:
+                    active_ff += 1
+                    if active_dl > 0:
+                        saw_dl_ff_overlap = True
+                try:
+                    time.sleep(0.05)
+                    # Force Stage 3 ffmpeg failure on p0's first candidate (both remux + transcode)
+                    # to exercise Stage 3 inline candidate #2 fallback.
+                    in_path = cmd[cmd.index("-i") + 1]
+                    if Path(in_path).read_bytes().endswith(b"p0_a"):
+                        fail_first_t0_ff[0] = False
+                        return SimpleNamespace(returncode=1, stdout="", stderr="ffmpeg conversion/tagging failed: corrupt stream")
+                    Path(cmd[-1]).write_bytes(b"final-opus-audio")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                finally:
+                    with overlap_lock:
+                        active_ff -= 1
+
+            class _Res:
+                def resolve(self, _url, *, progress_cb=None, cancel_cb=None):
+                    return list(playlist)
+
+            lib = SongLibrary(root, cache_path=Path(td) / "lib.sqlite3")
+            statuses: list[Any] = []
+            with TrackDownloader(
+                root,
+                audio_format="opus",
+                ffmpeg_bin="/fake/ffmpeg",
+                runner=fake_ffmpeg_runner,
+                use_python_api=True,
+            ) as dl:
+                with (
+                    mock.patch.object(dl, "_search", side_effect=fake_search),
+                    mock.patch.object(dl, "_download_raw_api_with_meta", side_effect=fake_raw_api),
+                    mock.patch.object(lib, "register_files", wraps=lib.register_files) as spy_reg,
+                ):
+                    imp = SpotifyImporter(
+                        root,
+                        resolver=_Res(),  # type: ignore[arg-type]
+                        downloader=dl,
+                        library=lib,
+                        max_workers=4,
+                    )
+                    res = imp.import_url(
+                        "https://open.spotify.com/playlist/PIPE8",
+                        status_cb=statuses.append,
+                    )
+
+            self.assertEqual(res.requested, 9)
+            self.assertEqual(res.downloaded, 8)
+            self.assertEqual(res.existing, 1)
+            self.assertEqual(res.failures, [])
+            self.assertTrue(saw_dl_ff_overlap, "Stage 2 download must overlap with Stage 3 ffmpeg")
+            self.assertFalse(fail_first_t0_ff[0], "Stage 3 fallback on p0 candidate #1 must have triggered")
+            self.assertEqual(spy_reg.call_count, 1)
+            self.assertEqual(len(spy_reg.call_args.args[0]), 8)
+            self.assertEqual(list(root.glob(".mp3play-*")), [])
+            # Exact order preserved including duplicate p0 at end
+            self.assertEqual(Path(res.paths[0]).name, "Artist 0 - Pipe Track 0.opus")
+            self.assertEqual(res.paths[-1], res.paths[0])
+            # Monotonic overall_percent
+            dl_snaps = [s for s in statuses if s.phase in ("downloading", "done")]
+            overalls = [s.overall_percent for s in dl_snaps]
+            self.assertEqual(overalls, sorted(overalls))
+            self.assertEqual(dl_snaps[-1].overall_percent, 100.0)
+
+            # Mid-flight cancellation cleans ALL tempdirs and raises promptly
+            cancel_dir = Path(td) / "CancelMusic"
+            cancel_dir.mkdir()
+            cancel_ev = threading.Event()
+            cancel_tracks = [
+                SpotifyTrack(f"c{i}", f"Cancel {i}", ("Act",), duration_ms=180_000)
+                for i in range(12)
+            ]
+
+            def slow_raw_cancel(cand, tempdir, *, track=None, cancel_cb=None, tracker=None):
+                if track and track.spotify_id == "c0":
+                    raw = Path(tempdir) / "source.webm"
+                    raw.write_bytes(b"ok")
+                    return str(raw), "opus", True
+                for _ in range(50):
+                    if cancel_cb and cancel_cb():
+                        raise DownloadCancelledError("cancelled")
+                    time.sleep(0.01)
+                raw = Path(tempdir) / "source.webm"
+                raw.write_bytes(b"ok")
+                return str(raw), "opus", True
+
+            def ff_trigger_cancel(cmd, _timeout):
+                Path(cmd[-1]).write_bytes(b"done")
+                cancel_ev.set()
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            cancel_lib = SongLibrary(cancel_dir, cache_path=Path(td) / "cancel.sqlite3")
+            with TrackDownloader(
+                cancel_dir,
+                audio_format="opus",
+                ffmpeg_bin="/fake/ffmpeg",
+                runner=ff_trigger_cancel,
+                use_python_api=True,
+            ) as dl_c:
+                with (
+                    mock.patch.object(dl_c, "_search", side_effect=fake_search),
+                    mock.patch.object(dl_c, "_download_raw_api_with_meta", side_effect=slow_raw_cancel),
+                ):
+                    imp_c = SpotifyImporter(
+                        cancel_dir,
+                        resolver=SimpleNamespace(resolve=lambda _u, **_kw: list(cancel_tracks)),  # type: ignore[arg-type]
+                        downloader=dl_c,
+                        library=cancel_lib,
+                        max_workers=4,
+                    )
+                    t0 = time.monotonic()
+                    with self.assertRaises(SpotifyImportCancelled):
+                        imp_c.import_url(
+                            "https://open.spotify.com/playlist/CANCEL12",
+                            cancel_cb=cancel_ev.is_set,
+                        )
+                    elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.5)
+            self.assertEqual(list(cancel_dir.glob(".mp3play-*")), [])
+            self.assertIsNotNone(cancel_lib.lookup("Cancel 0", "Act"))
+
+    def test_view_count_parsing_and_highest_view_priority_with_guards(self) -> None:
+        from mp3play.downloader import (
+            _parse_innertube_search_response,
+            _parse_view_count_text,
+        )
+
+        # 1) _parse_view_count_text handles exact, K/M/B, No views, and empty/invalid inputs
+        self.assertEqual(_parse_view_count_text("1,234,567 views"), 1_234_567)
+        self.assertEqual(_parse_view_count_text("1.2B views"), 1_200_000_000)
+        self.assertEqual(_parse_view_count_text("45.6M views"), 45_600_000)
+        self.assertEqual(_parse_view_count_text("850K views"), 850_000)
+        self.assertEqual(_parse_view_count_text("No views"), 0)
+        self.assertEqual(_parse_view_count_text(""), 0)
+
+        # 2) InnerTube response parsing extracts view_count from viewCountText / shortViewCountText
+        sample_it = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "vidA",
+                                                    "title": {"runs": [{"text": "Artist - Song"}]},
+                                                    "ownerText": {"runs": [{"text": "Artist"}]},
+                                                    "lengthText": {"simpleText": "3:20"},
+                                                    "viewCountText": {"simpleText": "12,345,678 views"},
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "vidB",
+                                                    "title": {"simpleText": "Artist - Song (Official Audio)"},
+                                                    "ownerText": {"simpleText": "Artist - Topic"},
+                                                    "lengthText": {"simpleText": "3:20"},
+                                                    "shortViewCountText": {"simpleText": "950K views"},
+                                                }
+                                            },
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        parsed = _parse_innertube_search_response(sample_it, "ytsearch5", limit=5)
+        self.assertEqual([c.view_count for c in parsed], [12_345_678, 950_000])
+
+        # 3) Highest view count wins among strong matches (even over low-view Official Audio/VEVO)
+        tr = SpotifyTrack("v1", "Blinding Lights", ("The Weeknd",), duration_ms=200_000)
+        c_low_official = SearchCandidate(
+            "https://yt/low", "The Weeknd - Blinding Lights (Official Audio)", "TheWeekndVEVO", 200.0, "ytsearch5", 0.0, 3_000
+        )
+        c_high_clean = SearchCandidate(
+            "https://yt/high", "The Weeknd - Blinding Lights", "The Weeknd", 202.0, "ytsearch5", 0.0, 900_000_000
+        )
+        c_mid = SearchCandidate(
+            "https://yt/mid", "Blinding Lights", "The Weeknd - Topic", 200.0, "ytsearch5", 0.0, 400_000_000
+        )
+        c_karaoke_huge = SearchCandidate(
+            "https://yt/karaoke", "The Weeknd - Blinding Lights (Karaoke)", "Karaoke", 200.0, "ytsearch5", 0.0, 2_000_000_000
+        )
+        c_weak_huge = SearchCandidate(
+            "https://yt/weak", "The Weeknd - Blinding Lights Mashup Intro Part 2 Extended Mix", "The Weeknd", 200.0, "ytsearch5", 0.0, 5_000_000_000
+        )
+        ranked = select_candidates(
+            tr,
+            [c_low_official, c_karaoke_huge, c_mid, c_high_clean],
+            max_candidates=3,
+        )
+        self.assertEqual([c.url for c in ranked], ["https://yt/high", "https://yt/mid", "https://yt/low"])
+        self.assertEqual([c.view_count for c in ranked], [900_000_000, 400_000_000, 3_000])
+        top = select_candidate(tr, [c_low_official, c_karaoke_huge, c_mid, c_high_clean])
+        self.assertIsNotNone(top)
+        assert top is not None
+        self.assertEqual(top.url, "https://yt/high")
+        self.assertEqual(top.view_count, 900_000_000)
+
+        # Weak partial match with huge views cannot beat a strong match
+        tr_short = SpotifyTrack("v2", "Snowchild", ("The Weeknd",), duration_ms=247_000)
+        strong_exact = SearchCandidate(
+            "https://yt/exact", "The Weeknd - Snowchild (Official Audio)", "The Weeknd", 247.0, "ytsearch5", 0.0, 25_000_000
+        )
+        weak_other = SearchCandidate(
+            "https://yt/other", "The Weeknd - Snow", "The Weeknd", 247.0, "ytsearch5", 0.0, 1_500_000_000
+        )
+        self.assertEqual(select_candidate(tr_short, [weak_other, strong_exact]).url, "https://yt/exact")  # type: ignore[union-attr]
+
+    def test_yt_jsc_thread_progress_hook_emits_cold_and_warm_milestones(self) -> None:
+        import shutil
+        from mp3play.yt_jsc import PersistentNodeWorker, set_thread_progress_cb
+
+        node_path = shutil.which("node")
+        if not node_path:
+            self.skipTest("node not available")
+
+        worker = PersistentNodeWorker()
+        boot_js = (
+            "var jsc = { default: function(inp) { "
+            "return { type: 'result', preprocessed_player: '_result.n = function(x){ return x + \"_ok\"; };', "
+            "responses: inp.requests.map(function(r){ var d = {}; r.challenges.forEach(function(c){ d[c] = c + '_ok'; }); return { type: 'result', data: d }; }) }; "
+            "} };"
+        )
+        events: list[tuple[str, float, str]] = []
+        set_thread_progress_cb(lambda s, p, d: events.append((s, p, d)))
+        try:
+            res1 = worker.solve(
+                player_url="https://yt/player_hook.js",
+                requests_payload=[{"type": "n", "challenges": ["abc"]}],
+                get_player_fn=lambda: "/* player */",
+                get_boot_fn=lambda: boot_js,
+                node_path=node_path,
+                version_tuple=(22, 0, 0),
+            )
+            self.assertEqual(res1["type"], "result")
+            cold_details = [d for _, _, d in events]
+            self.assertTrue(any("Fetching" in d for d in cold_details))
+            self.assertTrue(any("Compiling" in d for d in cold_details))
+
+            events.clear()
+            res2 = worker.solve(
+                player_url="https://yt/player_hook.js",
+                requests_payload=[{"type": "n", "challenges": ["xyz"]}],
+                get_player_fn=lambda: "/* should not fetch */",
+                get_boot_fn=lambda: boot_js,
+                node_path=node_path,
+                version_tuple=(22, 0, 0),
+            )
+            self.assertEqual(res2["type"], "result")
+            self.assertTrue(any("Solving" in d for _, _, d in events))
+        finally:
+            set_thread_progress_cb(None)
+            worker.shutdown()
 
 
 if __name__ == "__main__":

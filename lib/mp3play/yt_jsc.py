@@ -7,11 +7,11 @@ long-lived, sandboxed Node.js worker that compiles and caches each player's
 solver functions in memory.
 
 Key properties:
-- **1 persistent Node process total** across all 1..32 download workers
+- **1 persistent Node process total** across all concurrent download workers
   (warm solves take ~0.5 ms -> ~1,900 solves/sec).
-- **Single-flight player fetch & compile:** when 32 workers hit the same
+- **Single-flight player fetch & compile:** when many workers hit the same
   ``player_url`` simultaneously, only 1 thread fetches ``base.js`` and compiles
-  the solver once; the other 31 threads wait on an ``Event`` and then hit the
+  the solver once; the other threads wait on an ``Event`` and then hit the
   in-memory compiled solver cache.
 - **LRU-bounded compiled solver cache** (max 4 player URLs) with explicit drop
   of raw/preprocessed source strings + ``global.gc()`` after compile.
@@ -43,7 +43,27 @@ __all__ = [
     "release_persistent_worker",
     "shutdown_persistent_worker",
     "register_persistent_node_jcp",
+    "set_thread_progress_cb",
 ]
+
+_TLS = threading.local()
+
+
+def set_thread_progress_cb(
+    cb: Callable[[str, float, str], None] | None,
+) -> None:
+    """Register (or clear) a per-thread callback for JS challenge solver progress."""
+    _TLS.progress_cb = cb
+
+
+def _emit_thread_progress(stage: str, percent: float, detail: str) -> None:
+    cb = getattr(_TLS, "progress_cb", None)
+    if cb is None:
+        return
+    try:
+        cb(stage, percent, detail)
+    except Exception:
+        pass
 
 _COLD_TIMEOUT_SECS: float = 45.0
 _WARM_TIMEOUT_SECS: float = 15.0
@@ -417,6 +437,7 @@ class PersistentNodeWorker:
                     and self._runtime_sig == sig
                 )
             if is_known:
+                _emit_thread_progress("resolving", 17.0, "Solving YouTube JS…")
                 try:
                     with self._io_lock:
                         resp = self._send_and_recv_locked(
@@ -462,12 +483,15 @@ class PersistentNodeWorker:
                     self._inflight_players[player_url] = leader_event
 
             if wait_event is not None:
+                _emit_thread_progress("resolving", 14.0, "Waiting for YouTube JS solver…")
                 wait_event.wait(timeout=_INFLIGHT_WAIT_SECS)
                 continue
 
             assert leader_event is not None
             try:
+                _emit_thread_progress("resolving", 14.0, "Fetching YouTube JS player…")
                 player_js = get_player_fn()
+                _emit_thread_progress("resolving", 16.0, "Compiling YouTube JS solver…")
                 with self._io_lock:
                     resp = self._send_and_recv_locked(
                         {

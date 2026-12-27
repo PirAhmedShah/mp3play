@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""mp3play-native-host - Chrome Native Messaging bridge for mp3play (no daemon)."""
+
+import os
+import sys
+
+_LIB_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+    "lib",
+)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+
+def main(*args, **kwargs) -> int:
+    from mp3play.native_host import main as host_main
+
+    return host_main(*args, **kwargs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

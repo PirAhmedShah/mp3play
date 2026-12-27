@@ -20,8 +20,6 @@ __all__ = [
     "DOWNLOAD_QUALITIES",
     "DEFAULT_DOWNLOAD_FORMAT",
     "DEFAULT_DOWNLOAD_QUALITY",
-    "DEFAULT_DOWNLOAD_WORKERS",
-    "MAX_DOWNLOAD_WORKERS",
     "RepeatMode",
     "PlayerMode",
     "ViewMode",
@@ -89,8 +87,6 @@ DOWNLOAD_FORMATS: tuple[str, ...] = ("opus", "m4a", "mp3", "flac")
 DOWNLOAD_QUALITIES: tuple[str, ...] = ("0", "128", "192", "256", "320")
 DEFAULT_DOWNLOAD_FORMAT: str = "opus"
 DEFAULT_DOWNLOAD_QUALITY: str = "320"
-DEFAULT_DOWNLOAD_WORKERS: int = 4
-MAX_DOWNLOAD_WORKERS: int = 32
 
 
 def _clamp_eq_db(val: float) -> float:
@@ -669,7 +665,6 @@ class AppConfig:
     music_dir: str = "~/Music"
     download_format: str = DEFAULT_DOWNLOAD_FORMAT
     download_quality: str = DEFAULT_DOWNLOAD_QUALITY
-    download_workers: int = DEFAULT_DOWNLOAD_WORKERS
     spotify_client_id: str = ""
     spotify_client_secret: str = ""
     ytdlp_cookies_from_browser: str = ""
@@ -696,7 +691,9 @@ class ActiveDownloadItem:
 
     label: str
     percent: float = 0.0
-    stage: str = "downloading"  # "searching" | "downloading" | "converting" | "tagging"
+    stage: str = "downloading"  # "searching" | "resolving" | "downloading" | "converting" | "tagging"
+    detail: str = ""
+    speed_bps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

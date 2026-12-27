@@ -18,11 +18,9 @@ from .models import (
     BUILTIN_EQ_PRESETS,
     DEFAULT_DOWNLOAD_FORMAT,
     DEFAULT_DOWNLOAD_QUALITY,
-    DEFAULT_DOWNLOAD_WORKERS,
     DOWNLOAD_FORMATS,
     DOWNLOAD_QUALITIES,
     EQ_BAND_LABELS,
-    MAX_DOWNLOAD_WORKERS,
     AudioSettings,
     LoopPoints,
     PlayerMode,
@@ -1119,6 +1117,16 @@ def _cmd_add(ctx: Any, arg: str) -> None:
     ctx.add_paths(paths, recursive=recursive)
 
 
+def _is_spotify_or_tracklist(text: str) -> bool:
+    if _is_spotify_url(text):
+        return True
+    if text.strip().strip("\"'").lower().endswith(".json"):
+        from .tracklist import is_tracklist_file
+
+        return is_tracklist_file(text)
+    return False
+
+
 def _cmd_spotify(ctx: Any, arg: str) -> None:
     cleaned = arg.strip()
     if not cleaned:
@@ -1179,40 +1187,6 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
             ctx.set_spotify_download_missing(parse_bool(low))
         return
 
-    if sub in ("workers", "jobs", "concurrency"):
-        setter = getattr(ctx, "set_spotify_workers", None)
-        if not rest:
-            if callable(setter):
-                setter(None)
-            else:
-                cur = getattr(ctx, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
-                ctx.say(
-                    f"Spotify download workers: {cur} (1-{MAX_DOWNLOAD_WORKERS})",
-                    "info",
-                )
-            return
-        toks = rest.split()
-        if len(toks) != 1:
-            raise ValueError(f"usage: spotify workers [1-{MAX_DOWNLOAD_WORKERS}]")
-        try:
-            count = int(toks[0])
-        except ValueError as exc:
-            raise ValueError(
-                f"expected integer worker count 1-{MAX_DOWNLOAD_WORKERS}, got {toks[0]}"
-            ) from exc
-        if count < 1:
-            raise ValueError(
-                f"download workers must be at least 1 (1-{MAX_DOWNLOAD_WORKERS})"
-            )
-        clamped = min(MAX_DOWNLOAD_WORKERS, count)
-        if callable(setter):
-            setter(clamped)
-        else:
-            if hasattr(ctx, "download_workers"):
-                setattr(ctx, "download_workers", clamped)
-            ctx.say(f"Spotify download workers: {clamped}", "ok")
-        return
-
     if sub in ("format", "fmt"):
         _exec_spotify_format(ctx, rest)
         return
@@ -1231,8 +1205,8 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
                 return
             raise ValueError("usage: spotify add <spotify-url>")
         link = rest.strip("\"'")
-        if not _is_spotify_url(link):
-            raise ValueError("not a valid Spotify track, album, or playlist link")
+        if not _is_spotify_or_tracklist(link):
+            raise ValueError("not a valid Spotify link or .mp3play.json tracklist")
         ctx.spotify_import(link, mode="add")
         return
 
@@ -1246,18 +1220,18 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
                 return
             raise ValueError("usage: spotify replace <spotify-url>")
         link = rest.strip("\"'")
-        if not _is_spotify_url(link):
-            raise ValueError("not a valid Spotify track, album, or playlist link")
+        if not _is_spotify_or_tracklist(link):
+            raise ValueError("not a valid Spotify link or .mp3play.json tracklist")
         ctx.spotify_import(link, mode="replace")
         return
 
     link = cleaned.strip("\"'")
-    if _is_spotify_url(link):
+    if _is_spotify_or_tracklist(link):
         ctx.spotify_import(link, mode="prompt")
         return
 
     raise ValueError(
-        f"usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | format [opus|m4a|mp3|flac] [quality] | quality [128|192|256|320|best] | workers [1-{MAX_DOWNLOAD_WORKERS}] | auth [...] | retry | failed | status | cancel]"
+        "usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | format [opus|m4a|mp3|flac] [quality] | quality [128|192|256|320|best] | auth [...] | retry | failed | status | cancel]"
     )
 
 
@@ -1438,48 +1412,6 @@ def _complete_quality(_ctx: Any, arg: str) -> list[str]:
     return []
 
 
-def _cmd_workers(ctx: Any, arg: str) -> None:
-    rest = arg.strip()
-    setter = getattr(ctx, "set_spotify_workers", None)
-    if not rest:
-        if callable(setter):
-            setter(None)
-        else:
-            cur = getattr(ctx, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
-            ctx.say(
-                f"Spotify download workers: {cur} (1-{MAX_DOWNLOAD_WORKERS})",
-                "info",
-            )
-        return
-    toks = rest.split()
-    if len(toks) != 1:
-        raise ValueError(f"usage: workers [1-{MAX_DOWNLOAD_WORKERS}]")
-    try:
-        count = int(toks[0])
-    except ValueError as exc:
-        raise ValueError(
-            f"expected integer worker count 1-{MAX_DOWNLOAD_WORKERS}, got {toks[0]}"
-        ) from exc
-    if count < 1:
-        raise ValueError(
-            f"download workers must be at least 1 (1-{MAX_DOWNLOAD_WORKERS})"
-        )
-    clamped = min(MAX_DOWNLOAD_WORKERS, count)
-    if callable(setter):
-        setter(clamped)
-    else:
-        if hasattr(ctx, "download_workers"):
-            setattr(ctx, "download_workers", clamped)
-        ctx.say(f"Spotify download workers: {clamped}", "ok")
-
-
-def _complete_workers(_ctx: Any, arg: str) -> list[str]:
-    done, cur, _ = _split_arg_tokens(arg)
-    if not done:
-        return _complete_prefix_static(("1", "2", "4", "8", "12", "16", "24", "32"), cur)
-    return []
-
-
 def _cmd_remove(ctx: Any, arg: str) -> None:
     if not arg:
         ctx.remove_track(None)
@@ -1641,7 +1573,6 @@ _SPOTIFY_SUB_OPTS: tuple[str, ...] = (
     "download",
     "format",
     "quality",
-    "workers",
     "retry",
     "failed",
     "status",
@@ -1664,7 +1595,6 @@ _AUTH_BROWSER_OPTS: tuple[str, ...] = (
     "clear",
 )
 _AUTH_CLEAR_OPTS: tuple[str, ...] = ("all", "youtube", "browser", "cookies", "spotify")
-_WORKER_OPTS: tuple[str, ...] = ("1", "2", "4", "8", "12", "16", "24", "32")
 
 
 def _complete_on_off(_ctx: Any, arg: str) -> list[str]:
@@ -1839,8 +1769,6 @@ def _complete_spotify(ctx: Any, arg: str) -> list[str]:
             return _complete_prefix_static(_DOWNLOAD_FORMAT_OPTS, cur)
         if sub in ("quality", "qual", "bitrate"):
             return _complete_prefix_static(_DOWNLOAD_QUALITY_OPTS, cur)
-        if sub in ("workers", "jobs", "concurrency"):
-            return _complete_prefix_static(_WORKER_OPTS, cur)
         if sub in ("retry", "retry-failed"):
             return _complete_prefix_static(_SPOTIFY_RETRY_OPTS, cur)
     elif len(done) == 2 and sub in ("format", "fmt"):
@@ -2086,7 +2014,7 @@ def _build_default_template() -> tuple[
             name="spotify",
             aliases=("sp", "spot"),
             category="Playlist & Queue",
-            usage="spotify [url|add|replace|dir|download|format|quality|workers|auth|retry|failed|status|cancel]",
+            usage="spotify [url|add|replace|dir|download|format|quality|auth|retry|failed|status|cancel]",
             summary="Import Spotify track/album/playlist or configure downloader",
             handler=_cmd_spotify,
             completer=_complete_spotify,
@@ -2117,15 +2045,6 @@ def _build_default_template() -> tuple[
             summary="Show or persist YouTube (yt-dlp) & Spotify Web API auth",
             handler=_cmd_auth,
             completer=_complete_auth,
-        ),
-        CommandSpec(
-            name="workers",
-            aliases=("jobs",),
-            category="Playlist & Queue",
-            usage=f"workers [1-{MAX_DOWNLOAD_WORKERS}]",
-            summary="Show or set parallel download worker count",
-            handler=_cmd_workers,
-            completer=_complete_workers,
         ),
         CommandSpec(
             name="remove",

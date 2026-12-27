@@ -9,6 +9,7 @@ tagged with canonical metadata, and atomically moved into ``~/Music/``.
 from __future__ import annotations
 
 from collections import OrderedDict
+import copy
 from dataclasses import dataclass
 from functools import lru_cache
 import math
@@ -50,7 +51,52 @@ __all__ = [
 _LAZY_LOCK = threading.Lock()
 _ORIG_URLOPEN: Any = None
 _SEQ_MATCHER_CLS: Any = None
+_SLIM_IE_CLASSES: tuple[type[Any], ...] | None = None
 _UNSET = object()
+
+
+def _ensure_fd_headroom(needed_workers: int) -> None:
+    """Best-effort raise soft RLIMIT_NOFILE within kernel hard limit for high concurrency."""
+    if os.name != "posix":
+        return
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = max(4096, int(needed_workers) * 8 + 512)
+        if hard > 0:
+            target = min(hard, target)
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
+
+
+def _get_slim_ie_classes() -> tuple[type[Any], ...]:
+    """Lazily resolve the minimal yt-dlp InfoExtractor classes needed by mp3play."""
+    global _SLIM_IE_CLASSES
+    cached = _SLIM_IE_CLASSES
+    if cached is not None:
+        return cached
+    with _LAZY_LOCK:
+        if _SLIM_IE_CLASSES is not None:
+            return _SLIM_IE_CLASSES
+        try:
+            from yt_dlp.extractor.generic import GenericIE
+            from yt_dlp.extractor.soundcloud import SoundcloudIE, SoundcloudSearchIE
+            from yt_dlp.extractor.youtube import YoutubeIE, YoutubeSearchIE, YoutubeTabIE
+
+            _SLIM_IE_CLASSES = (
+                YoutubeIE,
+                YoutubeSearchIE,
+                YoutubeTabIE,
+                SoundcloudIE,
+                SoundcloudSearchIE,
+                GenericIE,
+            )
+        except Exception:
+            _SLIM_IE_CLASSES = ()
+        return _SLIM_IE_CLASSES
 
 
 def recommended_concurrent_fragments(max_workers: int) -> int:
@@ -167,13 +213,28 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PCT_STR_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 _YTDLP_CLI_PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 _PROGRESS_THROTTLE_SECS = 0.10
-_PROGRESS_MIN_DELTA = 2.0
+_PROGRESS_MIN_DELTA = 0.5
+_VIEW_PRIORITY_SCORE_BAND = 0.18
+_VIEW_COUNT_RE = re.compile(
+    r"(\d[\d,\s]*(?:\.\d+)?)\s*([kmb])?",
+    re.IGNORECASE,
+)
 _DEFAULT_CONCURRENT_FRAGMENTS = 4
 _MAX_CONCURRENT_FRAGMENTS = 16
 _DEFAULT_SOCKET_TIMEOUT = 20.0
 _DEFAULT_RETRIES = 2
 _COVER_CACHE_MAX_ENTRIES = 256
 _CANCEL_POLL_INTERVAL = 0.05
+_INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+_INNERTUBE_CLIENT_VERSION = "2.20250101.00.00"
+_INNERTUBE_SEARCH_PARAMS = "EgIQAfABAQ=="
+_INNERTUBE_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+_YTCFG_CACHE_TTL_SECS = 1800.0
+_YTCFG_UNCACHEABLE_CLIENTS = frozenset(("web_embedded",))
 _TRANSIENT_ERROR_RE = re.compile(
     r"\b(?:429|500|502|503|504|too many requests|timed?\s*out|"
     r"temporarily unavailable|connection reset|remote end closed|"
@@ -621,7 +682,7 @@ def classify_download_error(error: BaseException | str) -> DownloadFailureInfo:
         return DownloadFailureInfo(
             category="bot_check",
             reason="YouTube bot check triggered",
-            hint="Lower workers (`-j 2` / `spotify workers 2`), wait, or sign in via `--cookies-from-browser firefox` / `--cookies`",
+            hint="Wait and retry, or sign in via `--cookies-from-browser firefox` / `--cookies` (or `auth browser firefox`)",
             retryable=True,
             detail=raw,
         )
@@ -629,7 +690,7 @@ def classify_download_error(error: BaseException | str) -> DownloadFailureInfo:
         return DownloadFailureInfo(
             category="rate_limited",
             reason="Rate limited (HTTP 429)",
-            hint="Retry later or lower workers (`spotify workers 2`)",
+            hint="Wait a moment and retry, or sign in via `auth browser firefox` / `--cookies`",
             retryable=True,
             detail=raw,
         )
@@ -748,10 +809,36 @@ class SearchCandidate:
     duration_secs: float = 0.0
     source: str = ""
     score: float = 0.0
+    view_count: int = 0
 
     @property
     def display_name(self) -> str:
         return self.title or self.url
+
+
+def _parse_view_count_text(text: str) -> int:
+    """Parse view count strings like '1,234,567 views', '45.6M views', '850K', 'No views'."""
+    raw = str(text or "").strip()
+    if not raw or "no view" in raw.lower():
+        return 0
+    m = _VIEW_COUNT_RE.search(raw)
+    if not m:
+        return 0
+    num_s = m.group(1).replace(",", "").replace(" ", "")
+    suffix = (m.group(2) or "").lower()
+    try:
+        val = float(num_s)
+    except ValueError:
+        return 0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0
+    if suffix == "k":
+        val *= 1_000.0
+    elif suffix == "m":
+        val *= 1_000_000.0
+    elif suffix == "b":
+        val *= 1_000_000_000.0
+    return int(round(val))
 
 
 def _words(text: str) -> tuple[str, ...]:
@@ -940,7 +1027,7 @@ def select_candidates(
     min_score: float = 0.48,
     max_candidates: int = _MAX_CANDIDATES_PER_SOURCE,
 ) -> list[SearchCandidate]:
-    """Return up to ``max_candidates`` passing candidates sorted best-first."""
+    """Return up to ``max_candidates`` passing candidates prioritized by highest view count."""
     if not candidates or max_candidates <= 0:
         return []
     scored: list[tuple[float, int, SearchCandidate]] = []
@@ -966,7 +1053,15 @@ def select_candidates(
                 scored.append((sc, idx, cand))
     if not scored:
         return []
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    best_score = max(item[0] for item in scored)
+    tier_floor = best_score - _VIEW_PRIORITY_SCORE_BAND
+    scored.sort(
+        key=lambda item: (
+            (0, -item[2].view_count, -item[0], item[1])
+            if item[0] >= tier_floor
+            else (1, -item[0], -item[2].view_count, item[1])
+        )
+    )
     return [
         SearchCandidate(
             cand.url,
@@ -975,6 +1070,7 @@ def select_candidates(
             cand.duration_secs,
             cand.source,
             sc,
+            cand.view_count,
         )
         for sc, _idx, cand in scored[:max_candidates]
     ]
@@ -986,35 +1082,13 @@ def select_candidate(
     *,
     min_score: float = 0.48,
 ) -> SearchCandidate | None:
-    if not candidates:
-        return None
-    best_cand: SearchCandidate | None = None
-    best_score = -2.0
-    if score_candidate is _DEFAULT_SCORE_CANDIDATE:
-        prep = _PreparedTrack(track)
-        if not prep.exp_title and min_score > 0.0:
-            return None
-        for cand in candidates:
-            sc = _score_candidate_prepared(prep, cand)
-            if sc >= min_score and sc > best_score:
-                best_score = sc
-                best_cand = cand
-    else:
-        for cand in candidates:
-            sc = score_candidate(track, cand)
-            if sc >= min_score and sc > best_score:
-                best_score = sc
-                best_cand = cand
-    if best_cand is None:
-        return None
-    return SearchCandidate(
-        best_cand.url,
-        best_cand.title,
-        best_cand.uploader,
-        best_cand.duration_secs,
-        best_cand.source,
-        best_score,
+    ranked = select_candidates(
+        track,
+        candidates,
+        min_score=min_score,
+        max_candidates=1,
     )
+    return ranked[0] if ranked else None
 
 
 def _safe_component(text: str, *, max_len: int = 90) -> str:
@@ -1158,6 +1232,7 @@ class _TrackProgressTracker:
         "_lock",
         "_max_pct",
         "_last_stage",
+        "_last_detail",
         "_last_emitted_pct",
         "_last_emitted_rounded",
         "_last_emit_ts",
@@ -1173,6 +1248,7 @@ class _TrackProgressTracker:
         self._lock = threading.Lock()
         self._max_pct: float = 0.0
         self._last_stage: str = ""
+        self._last_detail: str = ""
         self._last_emitted_pct: float = -1.0
         self._last_emitted_rounded: float = -1.0
         self._last_emit_ts: float = 0.0
@@ -1185,6 +1261,7 @@ class _TrackProgressTracker:
         with self._lock:
             self._max_pct = 0.0
             self._last_stage = ""
+            self._last_detail = ""
             self._last_emitted_pct = -1.0
             self._last_emitted_rounded = -1.0
             self._last_emit_ts = 0.0
@@ -1214,19 +1291,21 @@ class _TrackProgressTracker:
             self._max_pct = pct
             stage_changed = stage != self._last_stage
             rounded_pct = round(pct, 1)
-            if not stage_changed and rounded_pct == self._last_emitted_rounded:
+            detail_s = f"{int(round(pct))}%" if detail is None else detail
+            detail_changed = bool(detail_s) and detail_s != self._last_detail
+            if not stage_changed and not detail_changed and rounded_pct == self._last_emitted_rounded:
                 return
             now = time.monotonic()
-            if not force and not stage_changed:
+            if not force and not stage_changed and not detail_changed:
                 dt = now - self._last_emit_ts
                 dp = pct - self._last_emitted_pct
                 if dt < _PROGRESS_THROTTLE_SECS and dp < _PROGRESS_MIN_DELTA:
                     return
             self._last_stage = stage
+            self._last_detail = detail_s
             self._last_emitted_pct = pct
             self._last_emitted_rounded = rounded_pct
             self._last_emit_ts = now
-            detail_s = f"{int(round(pct))}%" if detail is None else detail
             event = DownloadProgress(
                 track=self._track,
                 stage=stage,
@@ -1254,7 +1333,7 @@ class _TrackProgressTracker:
             frac, dl_b, tot_b = _extract_ytdlp_progress_fraction(status)
             if frac is None:
                 return
-            pct = 5.0 + 85.0 * frac
+            pct = 22.0 + 68.0 * frac
             self.emit(
                 "downloading",
                 pct,
@@ -1292,7 +1371,7 @@ class _TrackProgressTracker:
         frac, dl_b, tot_b = _extract_ytdlp_progress_fraction(status)
         if frac is None:
             return
-        pct = 5.0 + 85.0 * frac
+        pct = 22.0 + 68.0 * frac
         self.emit(
             "downloading",
             pct,
@@ -1328,7 +1407,7 @@ class _TrackProgressTracker:
                         )
                         self.emit(
                             "downloading",
-                            5.0 + 85.0 * frac,
+                            22.0 + 68.0 * frac,
                             detail=None,
                             force=(raw_pct >= 100.0),
                         )
@@ -1346,7 +1425,7 @@ class _TrackProgressTracker:
         if not math.isfinite(raw_pct):
             return
         frac = 0.0 if raw_pct <= 0.0 else (1.0 if raw_pct >= 100.0 else raw_pct / 100.0)
-        pct = 5.0 + 85.0 * frac
+        pct = 22.0 + 68.0 * frac
         self.emit(
             "downloading",
             pct,
@@ -1414,6 +1493,150 @@ def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
+def _is_real_ytdlp_cls(ydl_cls: Any) -> bool:
+    return isinstance(ydl_cls, type) and getattr(ydl_cls, "__module__", "").startswith("yt_dlp")
+
+
+def _is_youtube_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "youtube.com" in low or "youtu.be" in low
+
+
+def _parse_duration_text(text: str) -> float:
+    raw = str(text or "").strip()
+    if not raw or ":" not in raw:
+        return 0.0
+    parts = raw.split(":")
+    if not (2 <= len(parts) <= 3):
+        return 0.0
+    secs = 0
+    for part in parts:
+        p = part.strip()
+        if not p.isdigit():
+            return 0.0
+        secs = secs * 60 + int(p)
+    return float(secs) if secs > 0 else 0.0
+
+
+def _parse_search_limit(source_prefix: str, default: int = 5) -> int:
+    m = re.search(r"(\d+)$", str(source_prefix or "").strip())
+    if not m:
+        return default
+    try:
+        n = int(m.group(1))
+    except ValueError:
+        return default
+    return max(1, min(25, n))
+
+
+def _innertube_text(node: Any) -> str:
+    if not isinstance(node, dict):
+        return ""
+    simple = node.get("simpleText")
+    if isinstance(simple, str) and simple.strip():
+        return simple.strip()
+    runs = node.get("runs")
+    if isinstance(runs, list):
+        parts = [
+            r.get("text", "")
+            for r in runs
+            if isinstance(r, dict) and isinstance(r.get("text"), str)
+        ]
+        joined = "".join(parts).strip()
+        if joined:
+            return joined
+    return ""
+
+
+def _parse_innertube_search_response(
+    data: Any, source_prefix: str, *, limit: int = 5
+) -> list[SearchCandidate]:
+    if not isinstance(data, dict):
+        return []
+    sections = (
+        data.get("contents", {})
+        .get("twoColumnSearchResultsRenderer", {})
+        .get("primaryContents", {})
+        .get("sectionListRenderer", {})
+        .get("contents")
+    )
+    if not isinstance(sections, list):
+        return []
+    candidates: list[SearchCandidate] = []
+    append = candidates.append
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        items = sec.get("itemSectionRenderer", {}).get("contents")
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            vr = item.get("videoRenderer")
+            if not isinstance(vr, dict):
+                continue
+            raw_vid = vr.get("videoId")
+            vid = raw_vid.strip() if isinstance(raw_vid, str) else ""
+            if not vid:
+                continue
+            title = _innertube_text(vr.get("title"))
+            if not title:
+                continue
+            uploader = (
+                _innertube_text(vr.get("ownerText"))
+                or _innertube_text(vr.get("longBylineText"))
+                or _innertube_text(vr.get("shortBylineText"))
+            )
+            dur_s = _parse_duration_text(_innertube_text(vr.get("lengthText")))
+            views = _parse_view_count_text(
+                _innertube_text(vr.get("viewCountText"))
+                or _innertube_text(vr.get("shortViewCountText"))
+            )
+            append(
+                SearchCandidate(
+                    url=f"https://www.youtube.com/watch?v={vid}",
+                    title=title,
+                    uploader=uploader,
+                    duration_secs=dur_s,
+                    source=source_prefix,
+                    view_count=views,
+                )
+            )
+            if len(candidates) >= limit:
+                return candidates
+    return candidates
+
+
+@dataclass(slots=True)
+class _SearchPlan:
+    """Result of searching and ranking candidates for one source prefix."""
+
+    source_prefix: str
+    ranked: list[SearchCandidate]
+    errors: list[str]
+    failure_infos: list[DownloadFailureInfo]
+    attempts: int
+    fatal_abort: bool = False
+
+
+@dataclass(slots=True)
+class _RawDownloadArtifact:
+    """Intermediate downloaded audio artifact ready for Stage 3 tagging/remux/encode."""
+
+    track: SpotifyTrack
+    key: str
+    candidate: SearchCandidate
+    tempdir: str
+    raw_path: str
+    src_acodec: str
+    verified_info_duration: bool
+    cached_cover: bytes | None
+    cover_future: Future[bytes | None] | None
+    cli_already_converted: bool = False
+    attempts: int = 1
+
+
 def _parse_search_entries(data: Any, source_prefix: str) -> list[SearchCandidate]:
     entries: list[Any]
     if isinstance(data, dict):
@@ -1477,7 +1700,11 @@ def _parse_search_entries(data: Any, source_prefix: str) -> list[SearchCandidate
             if raw_up
             else ""
         )
-        append(SearchCandidate(url, title, uploader, duration, source_prefix))
+        raw_vc = entry.get("view_count")
+        if raw_vc is None:
+            raw_vc = entry.get("playback_count")
+        view_count = _opt_pos_int(raw_vc) or 0
+        append(SearchCandidate(url, title, uploader, duration, source_prefix, 0.0, view_count))
     return candidates
 
 
@@ -1621,7 +1848,18 @@ class TrackDownloader:
         self._ydl_gen: int = 0
         self._cookiejar_lock = threading.Lock()
         self._shared_cookiejar: Any = _UNSET
+        self._rd_lock = threading.Lock()
+        self._rd_instance_lock = threading.Lock()
+        self._shared_request_director: Any = None
         self._jsc_acquired: bool = False
+        self._ytcfg_lock = threading.Lock()
+        self._ytcfg_cache: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
+        self._ytcfg_inflight: dict[tuple[str, bool], threading.Event] = {}
+
+        # Dedicated keep-alive session for direct YouTube InnerTube search.
+        self._search_session_lock = threading.Lock()
+        self._search_session: Any = None
+        self._use_direct_youtube_search: bool = True
 
         # Cover art HTTP keep-alive session, single-flight cache, and async fetcher.
         self._http_lock = threading.Lock()
@@ -1660,13 +1898,39 @@ class TrackDownloader:
             self._jsc_acquired = False
         with self._cookiejar_lock:
             self._shared_cookiejar = _UNSET
+        with self._rd_lock:
+            shared_rd = self._shared_request_director
+            self._shared_request_director = None
+        with self._ytcfg_lock:
+            self._ytcfg_cache.clear()
+            for ev in self._ytcfg_inflight.values():
+                ev.set()
+            self._ytcfg_inflight.clear()
+        with self._search_session_lock:
+            search_sess = self._search_session
+            self._search_session = None
+        if search_sess is not None:
+            try:
+                search_sess.close()
+            except Exception:
+                pass
         for idx, ydl in enumerate(instances):
+            ydl_dict = getattr(ydl, "__dict__", None)
+            if isinstance(ydl_dict, dict) and ydl_dict.get("_request_director") is shared_rd:
+                ydl_dict.pop("_request_director", None)
             if idx > 0 and isinstance(getattr(ydl, "params", None), dict):
                 ydl.params.pop("cookiefile", None)
             close_fn = getattr(ydl, "close", None)
             if callable(close_fn):
                 try:
                     close_fn()
+                except Exception:
+                    pass
+        if shared_rd is not None:
+            close_rd = getattr(shared_rd, "close", None)
+            if callable(close_rd):
+                try:
+                    close_rd()
                 except Exception:
                     pass
         if jsc_was_acquired:
@@ -1867,15 +2131,17 @@ class TrackDownloader:
         candidate: SearchCandidate,
         *,
         cancel_cb: Callable[[], bool] | None = None,
+        verified_info_duration: bool = False,
     ) -> None:
         """Verify actual downloaded audio duration to block disguised previews/loops."""
+        is_sc = _is_soundcloud_source(candidate.source, candidate.url)
+        if verified_info_duration and not is_sc:
+            return
         actual_s = self._probe_audio_duration(raw_path, cancel_cb=cancel_cb)
         if actual_s is None:
             return
         expected_s = track.duration_ms / 1000.0 if track.duration_ms > 0 else 0.0
-        if _is_soundcloud_source(candidate.source, candidate.url) and _is_soundcloud_preview_duration(
-            expected_s, actual_s
-        ):
+        if is_sc and _is_soundcloud_preview_duration(expected_s, actual_s):
             raise DownloadError(
                 f"downloaded SoundCloud audio is a {actual_s:.0f}s preview clip",
                 category="preview_only",
@@ -1920,6 +2186,78 @@ class TrackDownloader:
                 f"{fallback}"
             )
         return fallback
+
+    def _fast_extractor_args(self) -> dict[str, dict[str, list[str]]]:
+        yt_args: dict[str, list[str]] = {
+            "player_skip": ["webpage", "initial_data"],
+            "skip": ["hls", "dash", "translated_subs"],
+        }
+        if self.cookies_file or self.cookies_from_browser:
+            yt_args["player_client"] = ["tv_downgraded"]
+        return {
+            "youtubetab": {"skip": ["webpage"]},
+            "youtube": yt_args,
+        }
+
+    def _install_shared_ytcfg_cache(self, ydl: Any) -> None:
+        """Cache static YouTube client configs (e.g. /tv) single-flight across worker threads."""
+        get_ie = getattr(ydl, "get_info_extractor", None)
+        if not callable(get_ie):
+            return
+        try:
+            yt_ie = get_ie("Youtube")
+        except Exception:
+            return
+        if yt_ie is None:
+            return
+        orig_dl = getattr(yt_ie, "_download_ytcfg", None)
+        if not callable(orig_dl) or getattr(orig_dl, "_mp3play_ytcfg_wrapped", False):
+            return
+
+        def _cached_download_ytcfg(client: str, video_id: str) -> Any:
+            client_s = str(client or "")
+            if not client_s or client_s in _YTCFG_UNCACHEABLE_CLIENTS:
+                return orig_dl(client, video_id)
+            is_auth = bool(getattr(yt_ie, "is_authenticated", False))
+            cache_key = (client_s, is_auth)
+            while True:
+                now = time.monotonic()
+                with self._ytcfg_lock:
+                    cached = self._ytcfg_cache.get(cache_key)
+                    if cached is not None and (now - cached[0]) < _YTCFG_CACHE_TTL_SECS:
+                        return copy.deepcopy(cached[1])
+                    inflight = self._ytcfg_inflight.get(cache_key)
+                    if inflight is None:
+                        inflight = threading.Event()
+                        self._ytcfg_inflight[cache_key] = inflight
+                        is_leader = True
+                    else:
+                        is_leader = False
+                if not is_leader:
+                    inflight.wait(timeout=30.0)
+                    now2 = time.monotonic()
+                    with self._ytcfg_lock:
+                        cached = self._ytcfg_cache.get(cache_key)
+                        if cached is not None and (now2 - cached[0]) < _YTCFG_CACHE_TTL_SECS:
+                            return copy.deepcopy(cached[1])
+                    continue
+                try:
+                    result = orig_dl(client, video_id)
+                    if isinstance(result, dict) and result:
+                        with self._ytcfg_lock:
+                            self._ytcfg_cache[cache_key] = (
+                                time.monotonic(),
+                                copy.deepcopy(result),
+                            )
+                        return copy.deepcopy(result)
+                    return result
+                finally:
+                    with self._ytcfg_lock:
+                        self._ytcfg_inflight.pop(cache_key, None)
+                        inflight.set()
+
+        setattr(_cached_download_ytcfg, "_mp3play_ytcfg_wrapped", True)
+        yt_ie._download_ytcfg = _cached_download_ytcfg
 
     def _get_ydl_state(self) -> _YdlWorkerState:
         with self._ydl_lock:
@@ -2001,8 +2339,16 @@ class TrackDownloader:
         if not self._has_yt_dlp_ejs():
             opts["remote_components"] = ["ejs:github"]
         ydl_cls = yt_dlp_mod.YoutubeDL
-        ydl = ydl_cls(opts)
-        if (self.cookies_file or self.cookies_from_browser) and hasattr(ydl_cls, "cookiejar"):
+        is_real_ytdlp = _is_real_ytdlp_cls(ydl_cls)
+        if is_real_ytdlp:
+            opts["extractor_args"] = copy.deepcopy(self._fast_extractor_args())
+            ydl = ydl_cls(opts, auto_init=False)
+            slim_ies = _get_slim_ie_classes()
+            if slim_ies:
+                for ie_cls in slim_ies:
+                    ydl.add_info_extractor(ie_cls())
+            else:
+                ydl.add_default_info_extractors()
             with self._cookiejar_lock:
                 if self._shared_cookiejar is _UNSET:
                     try:
@@ -2012,6 +2358,52 @@ class TrackDownloader:
                         pass
                 else:
                     ydl.__dict__["cookiejar"] = self._shared_cookiejar
+            with self._rd_lock:
+                if self._shared_request_director is None:
+                    try:
+                        rd = ydl._request_director
+                        for rh in getattr(rd, "handlers", {}).values():
+                            orig_get = getattr(rh, "_get_instance", None)
+                            if callable(orig_get) and not getattr(orig_get, "_mp3play_locked", False):
+                                inst_lock = self._rd_instance_lock
+
+                                def _locked_get(*a: Any, _fn: Any = orig_get, _lk: Any = inst_lock, **kw: Any) -> Any:
+                                    with _lk:
+                                        return _fn(*a, **kw)
+
+                                setattr(_locked_get, "_mp3play_locked", True)
+                                rh._get_instance = _locked_get
+                            if getattr(rh, "RH_NAME", "") == "requests":
+                                orig_create = getattr(rh, "_create_instance", None)
+                                if callable(orig_create) and not getattr(orig_create, "_mp3play_pooled", False):
+                                    def _pooled_create(*a: Any, _fn: Any = orig_create, **kw: Any) -> Any:
+                                        sess = _fn(*a, **kw)
+                                        try:
+                                            for ad in set(sess.adapters.values()):
+                                                ad.init_poolmanager(64, 512)
+                                        except Exception:
+                                            pass
+                                        return sess
+
+                                    setattr(_pooled_create, "_mp3play_pooled", True)
+                                    rh._create_instance = _pooled_create
+                        self._shared_request_director = rd
+                    except Exception:
+                        self._shared_request_director = None
+                if self._shared_request_director is not None:
+                    ydl.__dict__["_request_director"] = self._shared_request_director
+            self._install_shared_ytcfg_cache(ydl)
+        else:
+            ydl = ydl_cls(opts)
+            if (self.cookies_file or self.cookies_from_browser) and hasattr(ydl_cls, "cookiejar"):
+                with self._cookiejar_lock:
+                    if self._shared_cookiejar is _UNSET:
+                        try:
+                            self._shared_cookiejar = ydl.cookiejar
+                        except Exception:
+                            pass
+                    else:
+                        ydl.__dict__["cookiejar"] = self._shared_cookiejar
         state = _YdlWorkerState(ydl=ydl, opts=opts, logger=logger, gen=cur_gen)
         holder.append(state)
 
@@ -2020,6 +2412,9 @@ class TrackDownloader:
                 self._ydl_instances.append(ydl)
                 self._tls.ydl_state = state
             else:
+                ydl_dict = getattr(ydl, "__dict__", None)
+                if isinstance(ydl_dict, dict) and ydl_dict.get("_request_director") is self._shared_request_director:
+                    ydl_dict.pop("_request_director", None)
                 close_fn = getattr(ydl, "close", None)
                 if callable(close_fn):
                     try:
@@ -2028,6 +2423,31 @@ class TrackDownloader:
                         pass
                 return self._get_ydl_state()
         return state
+
+    def release_thread_ydl(self) -> None:
+        """Detach and free the calling thread's slim YoutubeDL instance while keeping shared pools alive."""
+        state: _YdlWorkerState | None = getattr(self._tls, "ydl_state", None)
+        if state is None:
+            return
+        self._tls.ydl_state = None
+        ydl = state.ydl
+        with self._ydl_lock:
+            try:
+                self._ydl_instances.remove(ydl)
+            except ValueError:
+                pass
+        ydl_dict = getattr(ydl, "__dict__", None)
+        if isinstance(ydl_dict, dict) and ydl_dict.get("_request_director") is self._shared_request_director:
+            ydl_dict.pop("_request_director", None)
+        params = getattr(ydl, "params", None)
+        if isinstance(params, dict):
+            params.pop("cookiefile", None)
+        close_fn = getattr(ydl, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     @staticmethod
     def _reset_ydl_state(
@@ -2266,7 +2686,105 @@ class TrackDownloader:
 
     # ---- Search ----------------------------------------------------------
 
-    def _search_api(
+    def _get_search_session(self) -> Any:
+        if _is_urlopen_patched():
+            return None
+        req_mod, adapter_cls = _get_requests()
+        if req_mod is None:
+            return None
+        sess = self._search_session
+        if sess is not None:
+            return sess
+        with self._search_session_lock:
+            if self._search_session is None:
+                sess = req_mod.Session()
+                if adapter_cls is not None:
+                    adapter = adapter_cls(pool_connections=32, pool_maxsize=256)
+                    sess.mount("http://", adapter)
+                    sess.mount("https://", adapter)
+                self._search_session = sess
+            return self._search_session
+
+    def _search_youtube_innertube(
+        self,
+        track: SpotifyTrack,
+        source_prefix: str,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+    ) -> list[SearchCandidate] | None:
+        if (
+            not self._use_direct_youtube_search
+            or self._opener is not None
+            or self._runner is not None
+            or _is_urlopen_patched()
+        ):
+            return None
+        session = self._get_search_session()
+        if session is None:
+            return None
+        if cancel_cb is not None and cancel_cb():
+            raise DownloadCancelledError("download cancelled")
+        query = f"{track.artist} - {track.title}".strip(" -")
+        limit = _parse_search_limit(source_prefix, default=5)
+        headers = {
+            "Content-Type": "application/json",
+            "Origin": "https://www.youtube.com",
+            "Referer": "https://www.youtube.com/",
+            "User-Agent": _INNERTUBE_USER_AGENT,
+            "X-YouTube-Client-Name": "1",
+            "X-YouTube-Client-Version": _INNERTUBE_CLIENT_VERSION,
+        }
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": _INNERTUBE_CLIENT_VERSION,
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "query": query,
+            "params": _INNERTUBE_SEARCH_PARAMS,
+        }
+        try:
+            with session.post(
+                _INNERTUBE_SEARCH_URL,
+                json=payload,
+                headers=headers,
+                timeout=min(15.0, self.socket_timeout),
+            ) as resp:
+                if cancel_cb is not None and cancel_cb():
+                    raise DownloadCancelledError("download cancelled")
+                status = int(getattr(resp, "status_code", 0) or 0)
+                if status == 429 or status >= 500:
+                    raise DownloadError(f"search failed: HTTP Error {status}")
+                if status != 200:
+                    return None
+                try:
+                    data = resp.json()
+                except Exception:
+                    return None
+        except DownloadCancelledError:
+            raise
+        except DownloadError:
+            raise
+        except Exception as exc:
+            if cancel_cb is not None and cancel_cb():
+                raise DownloadCancelledError("download cancelled") from exc
+            exc_name = type(exc).__name__.lower()
+            if (
+                isinstance(exc, (OSError, TimeoutError))
+                or "timeout" in exc_name
+                or "connection" in exc_name
+            ):
+                raise DownloadError(f"search failed: {exc}") from exc
+            return None
+
+        if not isinstance(data, dict) or not isinstance(data.get("contents"), dict):
+            return None
+        return _parse_innertube_search_response(data, source_prefix, limit=limit)
+
+    def _search_api_ytdlp(
         self,
         track: SpotifyTrack,
         source_prefix: str,
@@ -2299,6 +2817,25 @@ class TrackDownloader:
         finally:
             state.cancel_cb = None
         return _parse_search_entries(data, source_prefix)
+
+    def _search_api(
+        self,
+        track: SpotifyTrack,
+        source_prefix: str,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+    ) -> list[SearchCandidate]:
+        if cancel_cb is not None and cancel_cb():
+            raise DownloadCancelledError("download cancelled")
+        if source_prefix.startswith("ytsearch"):
+            yt_dlp_mod = self._import_yt_dlp()
+            if _is_real_ytdlp_cls(getattr(yt_dlp_mod, "YoutubeDL", None)):
+                direct = self._search_youtube_innertube(
+                    track, source_prefix, cancel_cb=cancel_cb
+                )
+                if direct is not None:
+                    return direct
+        return self._search_api_ytdlp(track, source_prefix, cancel_cb=cancel_cb)
 
     def _ytdlp_cookie_cli_args(self) -> list[str]:
         args: list[str] = []
@@ -2720,10 +3257,13 @@ class TrackDownloader:
         track: SpotifyTrack,
         *,
         is_soundcloud: bool = False,
-    ) -> None:
-        """Reject preview/sample streams and gross duration mismatches from yt-dlp info."""
+    ) -> bool:
+        """Reject preview/sample streams and gross duration mismatches from yt-dlp info.
+
+        Returns True when a positive duration was present in ``info`` and passed validation.
+        """
         if not isinstance(info, dict):
-            return
+            return False
         items: list[dict[str, Any]] = []
         req_dls = info.get("requested_downloads")
         if isinstance(req_dls, list):
@@ -2781,7 +3321,7 @@ class TrackDownloader:
                         actual_s = float(secs)
                         break
         if actual_s is None:
-            return
+            return False
         expected_s = track.duration_ms / 1000.0 if track.duration_ms > 0 else 0.0
         if is_soundcloud and _is_soundcloud_preview_duration(expected_s, actual_s):
             raise DownloadError(
@@ -2800,8 +3340,9 @@ class TrackDownloader:
                 hint="Skipped mismatched audio; retry later",
                 retryable=False,
             )
+        return True
 
-    def _download_raw_api(
+    def _download_raw_api_with_meta(
         self,
         candidate: SearchCandidate,
         tempdir: str,
@@ -2809,7 +3350,7 @@ class TrackDownloader:
         track: SpotifyTrack | None = None,
         cancel_cb: Callable[[], bool] | None = None,
         tracker: _TrackProgressTracker | None = None,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, bool]:
         if cancel_cb is not None and cancel_cb():
             raise DownloadCancelledError("download cancelled")
         yt_dlp_mod = self._import_yt_dlp()
@@ -2823,47 +3364,185 @@ class TrackDownloader:
             noplaylist=True,
             paths={"home": tempdir, "temp": tempdir},
         )
+        is_sc = _is_soundcloud_source(candidate.source, candidate.url)
+        is_real_ytdlp = _is_real_ytdlp_cls(type(state.ydl))
+        can_two_phase = (
+            is_real_ytdlp
+            and track is not None
+            and callable(getattr(state.ydl, "process_ie_result", None))
+        )
+
+        def _extract_and_download() -> tuple[Any, bool]:
+            if can_two_phase:
+                if tracker is not None:
+                    tracker.emit(
+                        "resolving",
+                        10.0,
+                        detail="Fetching stream info…",
+                        force=True,
+                    )
+                info0 = state.ydl.extract_info(candidate.url, download=False)
+                if cancel_cb is not None and cancel_cb():
+                    raise DownloadCancelledError("download cancelled")
+                verified = (
+                    self._validate_download_info(info0, track, is_soundcloud=is_sc)
+                    if track is not None
+                    else False
+                )
+                if tracker is not None:
+                    tracker.emit(
+                        "resolving",
+                        20.0,
+                        detail="Stream ready · connecting…",
+                        force=True,
+                    )
+                info1 = state.ydl.process_ie_result(info0, download=True)
+                if cancel_cb is not None and cancel_cb():
+                    raise DownloadCancelledError("download cancelled")
+                if track is not None and not verified:
+                    verified = self._validate_download_info(
+                        info1, track, is_soundcloud=is_sc
+                    )
+                return info1, verified
+            if tracker is not None:
+                tracker.emit(
+                    "resolving",
+                    10.0,
+                    detail="Fetching stream info…",
+                    force=True,
+                )
+            info_single = state.ydl.extract_info(candidate.url, download=True)
+            if cancel_cb is not None and cancel_cb():
+                raise DownloadCancelledError("download cancelled")
+            verified_single = (
+                self._validate_download_info(info_single, track, is_soundcloud=is_sc)
+                if track is not None
+                else False
+            )
+            return info_single, verified_single
+
+        def _wrap_exc(exc: BaseException) -> DownloadError:
+            detail = str(exc).strip() or state.logger.last_error or "yt-dlp download failed"
+            if is_sc and "requested format is not available" in detail.lower():
+                return DownloadError(
+                    f"SoundCloud preview clip only ({detail})",
+                    category="preview_only",
+                    retryable=False,
+                )
+            return DownloadError(detail)
+
         state.cancel_cb = cancel_cb
         state.progress_cb = (
             tracker.handle_ytdlp_hook if (tracker is not None and tracker.enabled) else None
         )
+        jsc_cb_set = False
+        if tracker is not None and tracker.enabled and is_real_ytdlp:
+            try:
+                from .yt_jsc import set_thread_progress_cb
+
+                set_thread_progress_cb(
+                    lambda stg, pct, det: tracker.emit(stg, pct, detail=det, force=True)
+                )
+                jsc_cb_set = True
+            except Exception:
+                jsc_cb_set = False
         try:
-            info = state.ydl.extract_info(candidate.url, download=True)
-        except DownloadCancelledError:
-            raise
-        except BaseException as exc:
-            if dl_cancelled_cls and isinstance(exc, dl_cancelled_cls):
-                raise DownloadCancelledError("download cancelled") from exc
-            if cancel_cb is not None and cancel_cb():
-                raise DownloadCancelledError("download cancelled") from exc
-            if isinstance(exc, Exception):
-                detail = str(exc).strip() or state.logger.last_error or "yt-dlp download failed"
+            try:
+                info, verified_dur = _extract_and_download()
+            except DownloadCancelledError:
+                raise
+            except DownloadError:
+                raise
+            except BaseException as exc:
+                if dl_cancelled_cls and isinstance(exc, dl_cancelled_cls):
+                    raise DownloadCancelledError("download cancelled") from exc
+                if cancel_cb is not None and cancel_cb():
+                    raise DownloadCancelledError("download cancelled") from exc
+                if not isinstance(exc, Exception):
+                    raise
+                wrapped = _wrap_exc(exc)
+                # Automatic fallback to full default yt-dlp extraction if fast-path
+                # YouTube extractor_args fails with a client/format error.
+                params = getattr(state.ydl, "params", None)
+                target_params = params if isinstance(params, dict) else state.opts
+                ext_args = target_params.get("extractor_args")
+                has_fast_yt = isinstance(ext_args, dict) and "youtube" in ext_args
+                cat = classify_download_error(wrapped).category
                 if (
-                    _is_soundcloud_source(candidate.source, candidate.url)
-                    and "requested format is not available" in detail.lower()
+                    is_real_ytdlp
+                    and _is_youtube_url(candidate.url)
+                    and has_fast_yt
+                    and cat in ("format_unavailable", "unknown")
                 ):
-                    raise DownloadError(
-                        f"SoundCloud preview clip only ({detail})",
-                        category="preview_only",
-                        retryable=False,
-                    ) from exc
-                raise DownloadError(detail) from exc
-            raise
+                    saved_yt_args = ext_args.pop("youtube", None)
+                    try:
+                        if tracker is not None:
+                            tracker.emit(
+                                "resolving",
+                                12.0,
+                                detail="Retrying full extract…",
+                                force=True,
+                            )
+                        self._clear_tempdir(tempdir)
+                        self._reset_ydl_state(
+                            state,
+                            extract_flat=False,
+                            noplaylist=True,
+                            paths={"home": tempdir, "temp": tempdir},
+                        )
+                        info, verified_dur = _extract_and_download()
+                    except DownloadCancelledError:
+                        raise
+                    except DownloadError:
+                        raise
+                    except BaseException as retry_exc:
+                        if dl_cancelled_cls and isinstance(retry_exc, dl_cancelled_cls):
+                            raise DownloadCancelledError("download cancelled") from retry_exc
+                        if cancel_cb is not None and cancel_cb():
+                            raise DownloadCancelledError("download cancelled") from retry_exc
+                        if isinstance(retry_exc, Exception):
+                            raise _wrap_exc(retry_exc) from retry_exc
+                        raise
+                    finally:
+                        if saved_yt_args is not None:
+                            ext_args["youtube"] = saved_yt_args
+                else:
+                    raise wrapped from exc
         finally:
+            if jsc_cb_set:
+                try:
+                    from .yt_jsc import set_thread_progress_cb
+
+                    set_thread_progress_cb(None)
+                except Exception:
+                    pass
             state.cancel_cb = None
             state.progress_cb = None
 
-        if cancel_cb is not None and cancel_cb():
-            raise DownloadCancelledError("download cancelled")
-        if track is not None:
-            self._validate_download_info(
-                info,
-                track,
-                is_soundcloud=_is_soundcloud_source(candidate.source, candidate.url),
-            )
-        return self._find_downloaded_file(tempdir, info=info, ydl=state.ydl)
+        raw_path, src_acodec = self._find_downloaded_file(
+            tempdir, info=info, ydl=state.ydl
+        )
+        return raw_path, src_acodec, verified_dur
 
-    def _download_candidate_api(
+    def _download_raw_api(
+        self,
+        candidate: SearchCandidate,
+        tempdir: str,
+        *,
+        track: SpotifyTrack | None = None,
+        cancel_cb: Callable[[], bool] | None = None,
+        tracker: _TrackProgressTracker | None = None,
+    ) -> tuple[str, str]:
+        raw_path, src_acodec, _verified = self._download_raw_api_with_meta(
+            candidate,
+            tempdir,
+            track=track,
+            cancel_cb=cancel_cb,
+            tracker=tracker,
+        )
+        return raw_path, src_acodec
+
+    def download_raw_candidate(
         self,
         track: SpotifyTrack,
         candidate: SearchCandidate,
@@ -2872,89 +3551,37 @@ class TrackDownloader:
         *,
         cancel_cb: Callable[[], bool] | None = None,
         tracker: _TrackProgressTracker | None = None,
-    ) -> str:
-        ffmpeg = self._ffmpeg()
-        if tracker is not None:
-            tracker.emit("downloading", 5.0, detail="Downloading…", force=True)
-        cached_cover, cover_future = self._start_cover_prefetch(
-            track, cancel_cb=cancel_cb
-        )
-        try:
-            raw_path, src_acodec = self._download_raw_api(
-                candidate, tempdir, track=track, cancel_cb=cancel_cb, tracker=tracker
-            )
-            self._validate_downloaded_file(
-                raw_path, track, candidate, cancel_cb=cancel_cb
-            )
-            cover_path = self._resolve_cover_prefetch(
-                cached_cover, cover_future, tempdir, cancel_cb=cancel_cb
-            )
-        except BaseException:
-            if cover_future is not None:
-                cover_future.cancel()
-            raise
-
-        tagged_path = os.path.join(tempdir, f"tagged.{self.audio_format}")
-        can_copy = _can_stream_copy(raw_path, src_acodec, self.audio_format)
-        if tracker is not None:
-            ff_stage = "tagging" if can_copy else "converting"
-            tracker.emit(
-                ff_stage,
-                92.0,
-                detail="Tagging…" if can_copy else "Converting…",
-                force=True,
-            )
-        tag_cmd = self._build_ffmpeg_cmd(
-            ffmpeg,
-            raw_path,
-            tagged_path,
-            track,
-            key,
-            cover_path=cover_path,
-            stream_copy=can_copy,
-        )
-        tag_res = self._run_ffmpeg_transcode(
-            tag_cmd, 180.0, cancel_cb=cancel_cb, is_transcode=not can_copy
-        )
-        if (self._returncode(tag_res) != 0 or not os.path.isfile(tagged_path)) and can_copy:
-            # Fallback to full transcode if stream-copy remuxing fails on exotic input.
-            if cancel_cb is not None and cancel_cb():
-                raise DownloadCancelledError("download cancelled")
+    ) -> _RawDownloadArtifact:
+        """Stage 2: download raw audio bytes and start cover prefetch without running ffmpeg."""
+        if self._should_use_python_api():
+            self._ffmpeg()
             if tracker is not None:
-                tracker.emit("converting", 92.0, detail="Converting…", force=True)
-            tag_cmd = self._build_ffmpeg_cmd(
-                ffmpeg,
-                raw_path,
-                tagged_path,
-                track,
-                key,
-                cover_path=cover_path,
-                stream_copy=False,
+                tracker.emit("resolving", 7.0, detail="Preparing extractor…", force=True)
+            cached_cover, cover_future = self._start_cover_prefetch(
+                track, cancel_cb=cancel_cb
             )
-            tag_res = self._run_ffmpeg_transcode(
-                tag_cmd, 180.0, cancel_cb=cancel_cb, is_transcode=True
+            try:
+                raw_path, src_acodec, verified_dur = self._download_raw_api_with_meta(
+                    candidate, tempdir, track=track, cancel_cb=cancel_cb, tracker=tracker
+                )
+            except BaseException:
+                if cover_future is not None:
+                    cover_future.cancel()
+                raise
+            return _RawDownloadArtifact(
+                track=track,
+                key=key,
+                candidate=candidate,
+                tempdir=tempdir,
+                raw_path=raw_path,
+                src_acodec=src_acodec,
+                verified_info_duration=verified_dur,
+                cached_cover=cached_cover,
+                cover_future=cover_future,
+                cli_already_converted=False,
             )
 
-        if self._returncode(tag_res) != 0 or not os.path.isfile(tagged_path):
-            err = self._stderr(tag_res).strip().splitlines()
-            detail = err[-1] if err else "ffmpeg conversion/tagging failed"
-            raise DownloadError(detail)
-
-        final_path = self._place_final_file(tagged_path, track, key)
-        if tracker is not None:
-            tracker.emit("done", 100.0, detail="Done", force=True)
-        return final_path
-
-    def _download_candidate_cli(
-        self,
-        track: SpotifyTrack,
-        candidate: SearchCandidate,
-        tempdir: str,
-        key: str,
-        *,
-        cancel_cb: Callable[[], bool] | None = None,
-        tracker: _TrackProgressTracker | None = None,
-    ) -> str:
+        # CLI path
         base = self._ytdlp_base()
         ffmpeg = self._ffmpeg()
         out_template = os.path.join(tempdir, "source.%(ext)s")
@@ -2996,7 +3623,7 @@ class TrackDownloader:
         ]
 
         if tracker is not None:
-            tracker.emit("downloading", 5.0, detail="Downloading…", force=True)
+            tracker.emit("resolving", 8.0, detail="Resolving stream…", force=True)
         cached_cover, cover_future = self._start_cover_prefetch(
             track, cancel_cb=cancel_cb
         )
@@ -3005,7 +3632,11 @@ class TrackDownloader:
                 cmd,
                 300.0,
                 cancel_cb=cancel_cb,
-                line_cb=(tracker.handle_cli_line if stream_cli_progress and tracker is not None else None),
+                line_cb=(
+                    tracker.handle_cli_line
+                    if stream_cli_progress and tracker is not None
+                    else None
+                ),
             )
             if self._returncode(res) != 0:
                 err = self._stderr(res).strip().splitlines()
@@ -3024,39 +3655,161 @@ class TrackDownloader:
             raw_path, _ = self._find_downloaded_file(
                 tempdir, prefer_ext=self.audio_format
             )
-            self._validate_downloaded_file(
-                raw_path, track, candidate, cancel_cb=cancel_cb
-            )
-            cover_path = self._resolve_cover_prefetch(
-                cached_cover, cover_future, tempdir, cancel_cb=cancel_cb
-            )
         except BaseException:
             if cover_future is not None:
                 cover_future.cancel()
             raise
+        return _RawDownloadArtifact(
+            track=track,
+            key=key,
+            candidate=candidate,
+            tempdir=tempdir,
+            raw_path=raw_path,
+            src_acodec="",
+            verified_info_duration=False,
+            cached_cover=cached_cover,
+            cover_future=cover_future,
+            cli_already_converted=True,
+        )
+
+    def finalize_raw_artifact(
+        self,
+        artifact: _RawDownloadArtifact,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+        tracker: _TrackProgressTracker | None = None,
+    ) -> str:
+        """Stage 3: validate duration, resolve cover art, remux/transcode/tag via ffmpeg, and place."""
+        ffmpeg = self._ffmpeg()
+        track = artifact.track
+        tempdir = artifact.tempdir
+        try:
+            if tracker is not None:
+                tracker.emit("tagging", 91.0, detail="Verifying & cover art…", force=True)
+            self._validate_downloaded_file(
+                artifact.raw_path,
+                track,
+                artifact.candidate,
+                cancel_cb=cancel_cb,
+                verified_info_duration=artifact.verified_info_duration,
+            )
+            cover_path = self._resolve_cover_prefetch(
+                artifact.cached_cover,
+                artifact.cover_future,
+                tempdir,
+                cancel_cb=cancel_cb,
+            )
+        except BaseException:
+            if artifact.cover_future is not None:
+                artifact.cover_future.cancel()
+            raise
+
+        tagged_path = os.path.join(tempdir, f"tagged.{self.audio_format}")
+        if artifact.cli_already_converted:
+            if tracker is not None:
+                tracker.emit("tagging", 93.0, detail="Tagging…", force=True)
+            tag_cmd = self._build_ffmpeg_cmd(
+                ffmpeg,
+                artifact.raw_path,
+                tagged_path,
+                track,
+                artifact.key,
+                cover_path=cover_path,
+                stream_copy=True,
+            )
+            tag_res = self._run(tag_cmd, 120.0, cancel_cb=cancel_cb)
+            if self._returncode(tag_res) != 0 or not os.path.isfile(tagged_path):
+                err = self._stderr(tag_res).strip().splitlines()
+                detail = err[-1] if err else "ffmpeg tagging failed"
+                raise DownloadError(detail)
+        else:
+            can_copy = _can_stream_copy(
+                artifact.raw_path, artifact.src_acodec, self.audio_format
+            )
+            if tracker is not None:
+                ff_stage = "tagging" if can_copy else "converting"
+                tracker.emit(
+                    ff_stage,
+                    93.0,
+                    detail="Tagging…" if can_copy else "Converting…",
+                    force=True,
+                )
+            tag_cmd = self._build_ffmpeg_cmd(
+                ffmpeg,
+                artifact.raw_path,
+                tagged_path,
+                track,
+                artifact.key,
+                cover_path=cover_path,
+                stream_copy=can_copy,
+            )
+            tag_res = self._run_ffmpeg_transcode(
+                tag_cmd, 180.0, cancel_cb=cancel_cb, is_transcode=not can_copy
+            )
+            if (self._returncode(tag_res) != 0 or not os.path.isfile(tagged_path)) and can_copy:
+                # Fallback to full transcode if stream-copy remuxing fails on exotic input.
+                if cancel_cb is not None and cancel_cb():
+                    raise DownloadCancelledError("download cancelled")
+                if tracker is not None:
+                    tracker.emit("converting", 93.0, detail="Converting…", force=True)
+                tag_cmd = self._build_ffmpeg_cmd(
+                    ffmpeg,
+                    artifact.raw_path,
+                    tagged_path,
+                    track,
+                    artifact.key,
+                    cover_path=cover_path,
+                    stream_copy=False,
+                )
+                tag_res = self._run_ffmpeg_transcode(
+                    tag_cmd, 180.0, cancel_cb=cancel_cb, is_transcode=True
+                )
+
+            if self._returncode(tag_res) != 0 or not os.path.isfile(tagged_path):
+                err = self._stderr(tag_res).strip().splitlines()
+                detail = err[-1] if err else "ffmpeg conversion/tagging failed"
+                raise DownloadError(detail)
 
         if tracker is not None:
-            tracker.emit("tagging", 92.0, detail="Tagging…", force=True)
-        tagged_path = os.path.join(tempdir, f"tagged.{self.audio_format}")
-        tag_cmd = self._build_ffmpeg_cmd(
-            ffmpeg,
-            raw_path,
-            tagged_path,
-            track,
-            key,
-            cover_path=cover_path,
-            stream_copy=True,
-        )
-        tag_res = self._run(tag_cmd, 120.0, cancel_cb=cancel_cb)
-        if self._returncode(tag_res) != 0 or not os.path.isfile(tagged_path):
-            err = self._stderr(tag_res).strip().splitlines()
-            detail = err[-1] if err else "ffmpeg tagging failed"
-            raise DownloadError(detail)
-
-        final_path = self._place_final_file(tagged_path, track, key)
+            tracker.emit("tagging", 98.0, detail="Saving to library…", force=True)
+        final_path = self._place_final_file(tagged_path, track, artifact.key)
         if tracker is not None:
             tracker.emit("done", 100.0, detail="Done", force=True)
         return final_path
+
+    def _download_candidate_api(
+        self,
+        track: SpotifyTrack,
+        candidate: SearchCandidate,
+        tempdir: str,
+        key: str,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+        tracker: _TrackProgressTracker | None = None,
+    ) -> str:
+        artifact = self.download_raw_candidate(
+            track, candidate, tempdir, key, cancel_cb=cancel_cb, tracker=tracker
+        )
+        return self.finalize_raw_artifact(
+            artifact, cancel_cb=cancel_cb, tracker=tracker
+        )
+
+    def _download_candidate_cli(
+        self,
+        track: SpotifyTrack,
+        candidate: SearchCandidate,
+        tempdir: str,
+        key: str,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+        tracker: _TrackProgressTracker | None = None,
+    ) -> str:
+        artifact = self.download_raw_candidate(
+            track, candidate, tempdir, key, cancel_cb=cancel_cb, tracker=tracker
+        )
+        return self.finalize_raw_artifact(
+            artifact, cancel_cb=cancel_cb, tracker=tracker
+        )
 
     def _download_candidate(
         self,
@@ -3147,6 +3900,154 @@ class TrackDownloader:
         except OSError:
             pass
 
+    def search_source_with_retries(
+        self,
+        track: SpotifyTrack,
+        source_prefix: str,
+        *,
+        cancel_cb: Callable[[], bool] | None = None,
+        tracker: _TrackProgressTracker | None = None,
+        progress_cb: Callable[[str], None] | None = None,
+        tempdir: str | None = None,
+    ) -> _SearchPlan:
+        """Stage 1: search one source prefix with transient retries and rank candidates."""
+        label = "YouTube" if source_prefix.startswith("ytsearch") else "SoundCloud"
+        max_transient_attempts = 1 + min(3, self.retries)
+        errors: list[str] = []
+        failure_infos: list[DownloadFailureInfo] = []
+        attempts = 0
+        candidates: list[SearchCandidate] = []
+        search_ok = False
+        fatal_abort = False
+
+        for s_attempt in range(max_transient_attempts):
+            if cancel_cb is not None and cancel_cb():
+                raise DownloadCancelledError("download cancelled")
+            if tracker is not None:
+                tracker.reset_attempt()
+            attempts += 1
+            try:
+                if tracker is not None:
+                    tracker.emit(
+                        "searching",
+                        2.0,
+                        detail=(
+                            f"Searching {label}…"
+                            if s_attempt == 0
+                            else f"Retrying {label} search ({s_attempt + 1}/{max_transient_attempts})…"
+                        ),
+                        force=True,
+                    )
+                if progress_cb is not None:
+                    if s_attempt == 0:
+                        progress_cb(f"Searching {label} for {track.title}…")
+                    else:
+                        progress_cb(
+                            f"Retrying {label} search for {track.title} "
+                            f"(attempt {s_attempt + 1}/{max_transient_attempts})…"
+                        )
+                candidates = self._search(
+                    track, source_prefix, cancel_cb=cancel_cb
+                )
+                search_ok = True
+                break
+            except DownloadCancelledError:
+                raise
+            except DownloadError as exc:
+                if cancel_cb is not None and cancel_cb():
+                    raise DownloadCancelledError("download cancelled") from exc
+                info = classify_download_error(exc)
+                if (
+                    s_attempt + 1 < max_transient_attempts
+                    and (info.category in _TRANSIENT_CATEGORIES or _is_transient_error(exc))
+                ):
+                    import random
+
+                    if tempdir:
+                        self._clear_tempdir(tempdir)
+                    _cancellable_sleep(
+                        random.uniform(0.4, 1.0) * (s_attempt + 1),
+                        cancel_cb=cancel_cb,
+                    )
+                    continue
+                if tempdir:
+                    self._clear_tempdir(tempdir)
+                errors.append(f"{source_prefix}: {exc}")
+                failure_infos.append(info)
+                if info.category in _FATAL_LOCAL_CATEGORIES:
+                    fatal_abort = True
+                break
+
+        if not search_ok:
+            return _SearchPlan(
+                source_prefix=source_prefix,
+                ranked=[],
+                errors=errors,
+                failure_infos=failure_infos,
+                attempts=attempts,
+                fatal_abort=fatal_abort,
+            )
+        if cancel_cb is not None and cancel_cb():
+            raise DownloadCancelledError("download cancelled")
+
+        ranked = select_candidates(
+            track, candidates, max_candidates=_MAX_CANDIDATES_PER_SOURCE
+        )
+        if not ranked:
+            no_match_msg = f"{source_prefix}: no good match"
+            errors.append(no_match_msg)
+            failure_infos.append(classify_download_error(no_match_msg))
+        elif tracker is not None:
+            tracker.emit("searching", 5.0, detail=f"Matched on {label}", force=True)
+        return _SearchPlan(
+            source_prefix=source_prefix,
+            ranked=ranked,
+            errors=errors,
+            failure_infos=failure_infos,
+            attempts=attempts,
+            fatal_abort=False,
+        )
+
+    @staticmethod
+    def _build_download_failure_error(
+        track: SpotifyTrack,
+        errors: Sequence[str],
+        failure_infos: Sequence[DownloadFailureInfo],
+        total_attempts: int,
+    ) -> DownloadError:
+        """Build a structured DownloadError choosing the most informative diagnosis."""
+        best_info: DownloadFailureInfo | None = None
+        for fi in failure_infos:
+            if best_info is None:
+                best_info = fi
+            elif (
+                best_info.category in _SECONDARY_FAILURE_CATEGORIES
+                and fi.category not in _SECONDARY_FAILURE_CATEGORIES
+            ):
+                best_info = fi
+            elif not best_info.retryable and fi.retryable:
+                best_info = fi
+        detail = "; ".join(errors) if errors else "no matching audio source found"
+        if best_info is None:
+            best_info = classify_download_error(detail)
+        else:
+            best_info = DownloadFailureInfo(
+                category=best_info.category,
+                reason=best_info.reason,
+                hint=best_info.hint,
+                retryable=best_info.retryable,
+                detail=_clean_error_detail(detail),
+            )
+        return DownloadError(
+            f"failed to download {track.title}: {best_info.summary}",
+            category=best_info.category,
+            reason=best_info.reason,
+            hint=best_info.hint,
+            retryable=best_info.retryable,
+            attempts=max(1, total_attempts),
+            failure_info=best_info,
+        )
+
     def download(
         self,
         track: SpotifyTrack,
@@ -3185,76 +4086,22 @@ class TrackDownloader:
                     if source_prefix.startswith("ytsearch")
                     else "SoundCloud"
                 )
-                candidates: list[SearchCandidate] = []
-                search_ok = False
-                for s_attempt in range(max_transient_attempts):
-                    if cancel_cb is not None and cancel_cb():
-                        raise DownloadCancelledError("download cancelled")
-                    if tracker is not None:
-                        tracker.reset_attempt()
-                    total_attempts += 1
-                    try:
-                        if tracker is not None:
-                            tracker.emit(
-                                "searching",
-                                2.0,
-                                detail=(
-                                    f"Searching {label}…"
-                                    if s_attempt == 0
-                                    else f"Retrying {label} search ({s_attempt + 1}/{max_transient_attempts})…"
-                                ),
-                                force=True,
-                            )
-                        if progress_cb is not None:
-                            if s_attempt == 0:
-                                progress_cb(f"Searching {label} for {track.title}…")
-                            else:
-                                progress_cb(
-                                    f"Retrying {label} search for {track.title} "
-                                    f"(attempt {s_attempt + 1}/{max_transient_attempts})…"
-                                )
-                        candidates = self._search(
-                            track, source_prefix, cancel_cb=cancel_cb
-                        )
-                        search_ok = True
-                        break
-                    except DownloadCancelledError:
-                        raise
-                    except DownloadError as exc:
-                        if cancel_cb is not None and cancel_cb():
-                            raise DownloadCancelledError("download cancelled") from exc
-                        info = classify_download_error(exc)
-                        if (
-                            s_attempt + 1 < max_transient_attempts
-                            and (info.category in _TRANSIENT_CATEGORIES or _is_transient_error(exc))
-                        ):
-                            import random
-
-                            self._clear_tempdir(tempdir)
-                            _cancellable_sleep(
-                                random.uniform(0.4, 1.0) * (s_attempt + 1),
-                                cancel_cb=cancel_cb,
-                            )
-                            continue
-                        self._clear_tempdir(tempdir)
-                        errors.append(f"{source_prefix}: {exc}")
-                        failure_infos.append(info)
-                        if info.category in _FATAL_LOCAL_CATEGORIES:
-                            fatal_abort = True
-                        break
-
-                if not search_ok:
-                    continue
-                if cancel_cb is not None and cancel_cb():
-                    raise DownloadCancelledError("download cancelled")
-
-                ranked = select_candidates(
-                    track, candidates, max_candidates=_MAX_CANDIDATES_PER_SOURCE
+                plan = self.search_source_with_retries(
+                    track,
+                    source_prefix,
+                    cancel_cb=cancel_cb,
+                    tracker=tracker,
+                    progress_cb=progress_cb,
+                    tempdir=tempdir,
                 )
+                total_attempts += plan.attempts
+                errors.extend(plan.errors)
+                failure_infos.extend(plan.failure_infos)
+                if plan.fatal_abort:
+                    fatal_abort = True
+                    break
+                ranked = plan.ranked
                 if not ranked:
-                    no_match_msg = f"{source_prefix}: no good match"
-                    errors.append(no_match_msg)
-                    failure_infos.append(classify_download_error(no_match_msg))
                     continue
 
                 source_blocked = False
@@ -3360,37 +4207,8 @@ class TrackDownloader:
 
             shutil.rmtree(tempdir, ignore_errors=True)
 
-        # Pick the most informative diagnosis (prefer primary/retryable failure over secondary fallback rejection).
-        best_info: DownloadFailureInfo | None = None
-        for fi in failure_infos:
-            if best_info is None:
-                best_info = fi
-            elif (
-                best_info.category in _SECONDARY_FAILURE_CATEGORIES
-                and fi.category not in _SECONDARY_FAILURE_CATEGORIES
-            ):
-                best_info = fi
-            elif not best_info.retryable and fi.retryable:
-                best_info = fi
-        detail = "; ".join(errors) if errors else "no matching audio source found"
-        if best_info is None:
-            best_info = classify_download_error(detail)
-        else:
-            best_info = DownloadFailureInfo(
-                category=best_info.category,
-                reason=best_info.reason,
-                hint=best_info.hint,
-                retryable=best_info.retryable,
-                detail=_clean_error_detail(detail),
-            )
-        raise DownloadError(
-            f"failed to download {track.title}: {best_info.summary}",
-            category=best_info.category,
-            reason=best_info.reason,
-            hint=best_info.hint,
-            retryable=best_info.retryable,
-            attempts=max(1, total_attempts),
-            failure_info=best_info,
+        raise self._build_download_failure_error(
+            track, errors, failure_infos, total_attempts
         )
 
     def download_with_result(

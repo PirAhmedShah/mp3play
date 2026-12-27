@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import os
+import queue
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -23,7 +24,18 @@ from .downloader import (
     DownloadCancelledError,
     DownloadError,
     DownloadFailureInfo,
+    SearchCandidate,
     TrackDownloader,
+    _CANCEL_POLL_INTERVAL,
+    _CANDIDATE_FALLBACK_CATEGORIES,
+    _FATAL_LOCAL_CATEGORIES,
+    _RawDownloadArtifact,
+    _SearchPlan,
+    _TRANSIENT_CATEGORIES,
+    _TrackProgressTracker,
+    _cancellable_sleep,
+    _ensure_fd_headroom,
+    _is_transient_error,
     classify_download_error,
     recommended_concurrent_fragments,
 )
@@ -33,11 +45,9 @@ from .models import (
     AppConfig,
     DEFAULT_DOWNLOAD_FORMAT,
     DEFAULT_DOWNLOAD_QUALITY,
-    DEFAULT_DOWNLOAD_WORKERS,
     DEFAULT_SUPPORTED_EXTS,
     DownloadProgress,
     ImportProgress,
-    MAX_DOWNLOAD_WORKERS,
 )
 from .songkey import song_key
 from .spotify import (
@@ -58,10 +68,10 @@ __all__ = [
     "build_importer",
 ]
 
-_ENV_DOWNLOAD_WORKERS = "MP3PLAY_DOWNLOAD_WORKERS"
 _ENV_COOKIES_FROM_BROWSER = "MP3PLAY_COOKIES_FROM_BROWSER"
 _ENV_COOKIES_FILE = "MP3PLAY_COOKIES"
 _PROGRESS_THROTTLE_SECS = 0.10
+_LARGE_BATCH_FORCE_COALESCE_SECS = 0.05
 _MAX_INLINE_ACTIVE_LABELS = 2
 
 
@@ -121,34 +131,6 @@ def _format_downloading_message(
     return f"Downloading {overall_int}% [{done}/{total}]…"
 
 
-def _clamp_workers(value: Any, default: int = DEFAULT_DOWNLOAD_WORKERS) -> int:
-    fallback = max(1, min(MAX_DOWNLOAD_WORKERS, int(default)))
-    if value is None or isinstance(value, bool):
-        return fallback
-    try:
-        parsed = int(str(value).strip())
-    except (TypeError, ValueError):
-        return fallback
-    return max(1, min(MAX_DOWNLOAD_WORKERS, parsed))
-
-
-def _resolve_workers(config: AppConfig, max_workers: int | None = None) -> int:
-    if max_workers is not None:
-        return _clamp_workers(max_workers)
-    env_raw = os.environ.get(_ENV_DOWNLOAD_WORKERS, "").strip()
-    if env_raw:
-        try:
-            env_val = int(env_raw)
-        except ValueError:
-            env_val = 0
-        if env_val >= 1:
-            return min(MAX_DOWNLOAD_WORKERS, env_val)
-    cfg_val = getattr(config, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
-    if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val >= 1:
-        return min(MAX_DOWNLOAD_WORKERS, cfg_val)
-    return DEFAULT_DOWNLOAD_WORKERS
-
-
 def _callable_accepted_kwargs(
     fn: Callable[..., Any],
     names: tuple[str, ...],
@@ -181,6 +163,35 @@ def _callable_accepted_kwargs(
 
 def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     return name in _callable_accepted_kwargs(fn, (name,))
+
+
+def _supports_staged_pipeline(downloader: Any) -> bool:
+    """Return True when ``downloader`` is an unpatched TrackDownloader supporting 3-stage pipelining."""
+    return (
+        isinstance(downloader, TrackDownloader)
+        and type(downloader).download is TrackDownloader.download
+        and "download" not in getattr(downloader, "__dict__", {})
+    )
+
+
+@dataclass(slots=True)
+class _PipelineJob:
+    slot_idx: int
+    key: str
+    track: SpotifyTrack
+    label: str
+    tracker: _TrackProgressTracker | None
+    tempdir: str | None = None
+    yt_plan: _SearchPlan | None = None
+    sc_searched: bool = False
+    current_source: str = "ytsearch5"
+    ranked: list[SearchCandidate] = field(default_factory=list)
+    next_cand_idx: int = 0
+    source_blocked: bool = False
+    fatal_abort: bool = False
+    errors: list[str] = field(default_factory=list)
+    failure_infos: list[DownloadFailureInfo] = field(default_factory=list)
+    total_attempts: int = 0
 
 
 class SpotifyImportCancelled(RuntimeError):
@@ -278,11 +289,21 @@ class SpotifyImporter:
         audio_quality: str = DEFAULT_DOWNLOAD_QUALITY,
         download_missing: bool = True,
         cache_path: str | os.PathLike[str] | None = None,
-        max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
+        max_workers: int | None = None,
     ) -> None:
         self.music_dir = os.path.abspath(os.path.expanduser(os.fspath(music_dir)))
         self.download_missing = bool(download_missing)
-        self.max_workers = _clamp_workers(max_workers)
+        if max_workers is None:
+            self.max_workers: int | None = None
+        else:
+            if isinstance(max_workers, bool):
+                self.max_workers = None
+            else:
+                try:
+                    self.max_workers = max(1, int(max_workers))
+                except (TypeError, ValueError):
+                    self.max_workers = None
+        self._auto_fragment_scaling: bool = downloader is None
         self.resolver = resolver if resolver is not None else SpotifyResolver()
         self.library = (
             library
@@ -300,7 +321,9 @@ class SpotifyImporter:
                 self.music_dir,
                 audio_format=audio_format,
                 audio_quality=audio_quality,
-                concurrent_fragments=recommended_concurrent_fragments(self.max_workers),
+                concurrent_fragments=recommended_concurrent_fragments(
+                    self.max_workers if self.max_workers is not None else 4
+                ),
             )
         )
 
@@ -378,6 +401,39 @@ class SpotifyImporter:
             status_cb=status_cb,
             cancel_cb=cancel_cb,
         )[0]
+
+    def import_tracklist_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        download: bool | None = None,
+        progress_cb: Callable[[str], None] | None = None,
+        status_cb: Callable[[ImportProgress], None] | None = None,
+        cancel_cb: Callable[[], bool] | None = None,
+    ) -> ImportResult:
+        """Load a local ``.mp3play.json`` tracklist and match/download all tracks."""
+        from .tracklist import load_tracklist_file
+
+        tracks, meta = load_tracklist_file(path)
+        label = meta.get("playlist_name") or os.path.basename(os.fspath(path))
+        msg = f"Loaded {len(tracks)} track(s) from {label}"
+        if progress_cb is not None:
+            try:
+                progress_cb(msg)
+            except Exception:
+                pass
+        if status_cb is not None:
+            try:
+                status_cb(ImportProgress(phase="resolving", message=msg))
+            except Exception:
+                pass
+        return self.import_tracks(
+            tracks,
+            download=download,
+            progress_cb=progress_cb,
+            status_cb=status_cb,
+            cancel_cb=cancel_cb,
+        )
 
     def retry_failed(
         self,
@@ -604,6 +660,15 @@ class SpotifyImporter:
         def _resolve_one(link: str) -> list[SpotifyTrack]:
             if _is_cancelled():
                 raise SpotifyImportCancelled("Spotify import cancelled")
+            from .tracklist import is_tracklist_file, load_tracklist_file
+
+            if is_tracklist_file(link):
+                tracks, meta = load_tracklist_file(link)
+                label = meta.get("playlist_name") or os.path.basename(link)
+                _emit_resolving_progress(f"Loaded {len(tracks)} track(s) from {label}")
+                if _is_cancelled():
+                    raise SpotifyImportCancelled("Spotify import cancelled")
+                return list(tracks)
             kwargs: dict[str, Any] = {}
             if resolver_has_progress:
                 kwargs["progress_cb"] = _emit_resolving_progress
@@ -618,12 +683,12 @@ class SpotifyImporter:
                 raise SpotifyImportCancelled("Spotify import cancelled")
             return list(resolved)
 
-        # ---- Step 1: Resolve all URLs (parallel when > 1 URL & workers > 1) ----
+        # ---- Step 1: Resolve all URLs (parallel when > 1 URL) ----
         entries_per_url: list[list[SpotifyTrack]]
         if len(urls) == 1:
             _emit_phase("resolving", "Resolving Spotify link…")
             entries_per_url = [_resolve_one(urls[0])]
-        elif self.max_workers <= 1:
+        elif self.max_workers is not None and self.max_workers <= 1:
             _emit_phase("resolving", f"Resolving {len(urls)} Spotify links…")
             entries_per_url = [_resolve_one(link) for link in urls]
         else:
@@ -631,7 +696,11 @@ class SpotifyImporter:
 
             _emit_phase("resolving", f"Resolving {len(urls)} Spotify links…")
             entries_per_url = [[] for _ in urls]
-            resolve_workers = min(self.max_workers, len(urls))
+            resolve_workers = (
+                len(urls)
+                if self.max_workers is None
+                else min(self.max_workers, len(urls))
+            )
             idx_iter = iter(range(len(urls)))
             pending_res: dict[Future[tuple[int, list[SpotifyTrack]]], int] = {}
             res_cancelled = False
@@ -853,8 +922,18 @@ class SpotifyImporter:
         failed_jobs = 0
 
         if total_jobs > 0:
-            effective_workers = min(self.max_workers, total_jobs)
+            effective_workers = (
+                total_jobs
+                if self.max_workers is None
+                else min(self.max_workers, total_jobs)
+            )
             parallel_mode = effective_workers > 1
+            if effective_workers > 8:
+                _ensure_fd_headroom(effective_workers)
+            if self._auto_fragment_scaling and isinstance(self.downloader, TrackDownloader):
+                self.downloader.concurrent_fragments = recommended_concurrent_fragments(
+                    effective_workers
+                )
             dl_accepted = _callable_accepted_kwargs(
                 self.downloader.download,
                 ("progress_cb", "track_progress_cb", "cancel_cb"),
@@ -870,6 +949,7 @@ class SpotifyImporter:
             high_water_overall = 0.0
             last_emit_ts = 0.0
             state_seq = 0
+            large_batch = total_jobs > 8
 
             def _flush_registrations(*, ignore_errors: bool = False) -> None:
                 with state_lock:
@@ -903,8 +983,16 @@ class SpotifyImporter:
                 with state_lock:
                     if abort_event.is_set():
                         return
-                    if not force and (now - last_emit_ts) < _PROGRESS_THROTTLE_SECS:
-                        return
+                    is_terminal = completed_jobs >= total_jobs or state_seq == 0
+                    if not is_terminal:
+                        if not force and (now - last_emit_ts) < _PROGRESS_THROTTLE_SECS:
+                            return
+                        if (
+                            force
+                            and large_batch
+                            and (now - last_emit_ts) < _LARGE_BATCH_FORCE_COALESCE_SECS
+                        ):
+                            return
                     last_emit_ts = now
                     n_act = len(active_map)
                     if n_act == 0:
@@ -989,18 +1077,25 @@ class SpotifyImporter:
                         pct = _clamp_percent(getattr(tp, "percent", 0.0), lo=0.0, hi=100.0)
                         display_stage = "tagging" if raw_stage == "done" else raw_stage
                         display_pct = 100.0 if raw_stage == "done" else min(99.9, pct)
-                        stage_changed = False
+                        detail = str(getattr(tp, "detail", "") or "")
+                        speed_bps = getattr(tp, "speed_bps", None)
+                        force_emit = False
                         with state_lock:
                             prev = active_map.get(slot_idx)
                             if prev is None:
                                 return
-                            stage_changed = display_stage != prev.stage
+                            force_emit = (
+                                display_stage != prev.stage
+                                or (bool(detail) and detail != prev.detail)
+                            )
                             active_map[slot_idx] = ActiveDownloadItem(
                                 label=label,
                                 percent=display_pct,
                                 stage=display_stage,
+                                detail=detail,
+                                speed_bps=speed_bps,
                             )
-                        _publish_download_state(force=stage_changed)
+                        _publish_download_state(force=force_emit)
 
                     def _worker_progress(detail: str) -> None:
                         if _is_cancelled() or saw_track_progress:
@@ -1099,6 +1194,576 @@ class SpotifyImporter:
                             slot_idx, key, entry
                         )
                         outcomes[res_key] = (status, abs_path, reason, f_info, attempts)
+                elif _supports_staged_pipeline(self.downloader):
+                    from concurrent.futures import ThreadPoolExecutor
+                    import random
+                    import shutil
+                    import tempfile
+
+                    dl: TrackDownloader = self.downloader  # type: ignore[assignment]
+                    dl._ffmpeg()
+                    if dl._should_use_python_api():
+                        dl._import_yt_dlp()
+                    else:
+                        dl._ytdlp_base()
+                    os.makedirs(dl.music_dir, exist_ok=True)
+
+                    max_transient_attempts = 1 + min(3, dl.retries)
+                    post_workers = min(total_jobs, max(2, (os.cpu_count() or 2) * 2))
+                    post_q: queue.Queue[
+                        tuple[_PipelineJob, _RawDownloadArtifact] | None
+                    ] = queue.Queue(maxsize=max(4, (os.cpu_count() or 2) * 2))
+
+                    job_iter = iter(unique_jobs)
+                    job_iter_lock = threading.Lock()
+                    tempdir_lock = threading.Lock()
+                    created_tempdirs: set[str] = set()
+                    stage_lock = threading.Lock()
+                    active_track_workers = effective_workers
+                    cancelled = False
+                    fatal_exc: BaseException | None = None
+
+                    def _cleanup_job_tempdir(job: _PipelineJob) -> None:
+                        td_path = job.tempdir
+                        if not td_path:
+                            return
+                        job.tempdir = None
+                        with tempdir_lock:
+                            created_tempdirs.discard(td_path)
+                        shutil.rmtree(td_path, ignore_errors=True)
+
+                    def _q_put(q: queue.Queue[Any], item: Any) -> bool:
+                        while True:
+                            if _is_cancelled():
+                                return False
+                            try:
+                                q.put(item, timeout=_CANCEL_POLL_INTERVAL)
+                                return True
+                            except queue.Full:
+                                continue
+
+                    def _q_get(q: queue.Queue[Any]) -> tuple[bool, Any]:
+                        while True:
+                            if _is_cancelled():
+                                return False, None
+                            try:
+                                return True, q.get(timeout=_CANCEL_POLL_INTERVAL)
+                            except queue.Empty:
+                                continue
+
+                    def _make_job_tracker(
+                        slot_idx: int, label: str, entry: SpotifyTrack
+                    ) -> _TrackProgressTracker:
+                        def _on_tp(tp: DownloadProgress) -> None:
+                            if _is_cancelled():
+                                return
+                            raw_stage = (
+                                str(getattr(tp, "stage", "") or "downloading")
+                                .strip()
+                                .lower()
+                            )
+                            pct = _clamp_percent(
+                                getattr(tp, "percent", 0.0), lo=0.0, hi=100.0
+                            )
+                            display_stage = (
+                                "tagging" if raw_stage == "done" else raw_stage
+                            )
+                            display_pct = (
+                                100.0 if raw_stage == "done" else min(99.9, pct)
+                            )
+                            detail = str(getattr(tp, "detail", "") or "")
+                            speed_bps = getattr(tp, "speed_bps", None)
+                            force_emit = False
+                            with state_lock:
+                                prev = active_map.get(slot_idx)
+                                if prev is None:
+                                    return
+                                force_emit = (
+                                    display_stage != prev.stage
+                                    or (bool(detail) and detail != prev.detail)
+                                )
+                                active_map[slot_idx] = ActiveDownloadItem(
+                                    label=label,
+                                    percent=display_pct,
+                                    stage=display_stage,
+                                    detail=detail,
+                                    speed_bps=speed_bps,
+                                )
+                            _publish_download_state(force=force_emit)
+
+                        return _TrackProgressTracker(entry, _on_tp)
+
+                    def _finish_job_ok(job: _PipelineJob, final_path: str) -> None:
+                        nonlocal completed_jobs
+                        abs_path = os.path.abspath(final_path)
+                        _cleanup_job_tempdir(job)
+                        with state_lock:
+                            pending_registrations.append(
+                                (abs_path, job.track.title, job.track.artist)
+                            )
+                            outcomes[job.key] = ("ok", abs_path, "", None, max(1, job.total_attempts))
+                            active_map.pop(job.slot_idx, None)
+                            if not abort_event.is_set():
+                                completed_jobs += 1
+                        if not abort_event.is_set():
+                            _publish_download_state(
+                                force=True,
+                                last_label=job.label,
+                                last_succeeded=True,
+                            )
+
+                    def _finish_job_failed(
+                        job: _PipelineJob, exc: BaseException | None = None
+                    ) -> None:
+                        nonlocal completed_jobs, failed_jobs
+                        _cleanup_job_tempdir(job)
+                        if exc is not None:
+                            info = classify_download_error(exc)
+                            attempts = max(
+                                1,
+                                getattr(exc, "attempts", 0) or job.total_attempts or 1,
+                            )
+                            reason_s = (
+                                info.summary if info.category != "unknown" else str(exc)
+                            )
+                        else:
+                            err_obj = dl._build_download_failure_error(
+                                job.track,
+                                job.errors,
+                                job.failure_infos,
+                                job.total_attempts,
+                            )
+                            info = classify_download_error(err_obj)
+                            attempts = max(1, err_obj.attempts)
+                            reason_s = (
+                                info.summary
+                                if info.category != "unknown"
+                                else str(err_obj)
+                            )
+                        with state_lock:
+                            outcomes[job.key] = (
+                                "failed",
+                                None,
+                                reason_s,
+                                info,
+                                attempts,
+                            )
+                            active_map.pop(job.slot_idx, None)
+                            if not abort_event.is_set():
+                                completed_jobs += 1
+                                failed_jobs += 1
+                        if not abort_event.is_set():
+                            _publish_download_state(
+                                force=True,
+                                last_label=job.label,
+                                last_succeeded=False,
+                            )
+
+                    def _acquire_raw_artifact(
+                        job: _PipelineJob,
+                    ) -> _RawDownloadArtifact | None:
+                        """Try remaining candidates for current_source, then scsearch3 fallback."""
+                        assert job.tempdir is not None
+                        while not job.fatal_abort:
+                            if _is_cancelled():
+                                raise SpotifyImportCancelled("Spotify import cancelled")
+                            label = (
+                                "YouTube"
+                                if job.current_source.startswith("ytsearch")
+                                else "SoundCloud"
+                            )
+                            while (
+                                not job.fatal_abort
+                                and not job.source_blocked
+                                and job.next_cand_idx < len(job.ranked)
+                            ):
+                                c_idx = job.next_cand_idx
+                                cand = job.ranked[c_idx]
+                                job.next_cand_idx += 1
+                                has_more = job.next_cand_idx < len(job.ranked)
+                                for d_attempt in range(max_transient_attempts):
+                                    if _is_cancelled():
+                                        raise SpotifyImportCancelled(
+                                            "Spotify import cancelled"
+                                        )
+                                    if c_idx > 0 or d_attempt > 0:
+                                        if job.tracker is not None:
+                                            job.tracker.reset_attempt()
+                                        job.total_attempts += 1
+                                    try:
+                                        if job.tracker is not None:
+                                            if d_attempt > 0:
+                                                det = (
+                                                    f"Retrying {label} "
+                                                    f"({d_attempt + 1}/{max_transient_attempts})…"
+                                                )
+                                            elif c_idx == 0:
+                                                det = f"Found on {label}"
+                                            else:
+                                                det = (
+                                                    f"Trying alternate #{c_idx + 1} "
+                                                    f"on {label}"
+                                                )
+                                            job.tracker.emit(
+                                                "searching",
+                                                5.0,
+                                                detail=det,
+                                                force=True,
+                                            )
+                                        return dl.download_raw_candidate(
+                                            job.track,
+                                            cand,
+                                            job.tempdir,
+                                            job.key,
+                                            cancel_cb=_is_cancelled,
+                                            tracker=job.tracker,
+                                        )
+                                    except (
+                                        SpotifyImportCancelled,
+                                        DownloadCancelledError,
+                                        SpotifyCancelledError,
+                                    ):
+                                        raise
+                                    except DownloadError as exc:
+                                        if _is_cancelled():
+                                            raise SpotifyImportCancelled(
+                                                "Spotify import cancelled"
+                                            ) from exc
+                                        info = classify_download_error(exc)
+                                        dl._clear_tempdir(job.tempdir)
+                                        if info.category == "bot_check":
+                                            job.errors.append(
+                                                f"{job.current_source}[#{c_idx + 1}]: {exc}"
+                                            )
+                                            job.failure_infos.append(info)
+                                            job.source_blocked = True
+                                            break
+                                        if info.category in _CANDIDATE_FALLBACK_CATEGORIES:
+                                            if (
+                                                info.category == "forbidden"
+                                                and not has_more
+                                                and d_attempt + 1
+                                                < max_transient_attempts
+                                            ):
+                                                _cancellable_sleep(
+                                                    random.uniform(0.4, 1.0)
+                                                    * (d_attempt + 1),
+                                                    cancel_cb=_is_cancelled,
+                                                )
+                                                continue
+                                            job.errors.append(
+                                                f"{job.current_source}[#{c_idx + 1}]: {exc}"
+                                            )
+                                            job.failure_infos.append(info)
+                                            break
+                                        if info.category in _FATAL_LOCAL_CATEGORIES:
+                                            job.errors.append(
+                                                f"{job.current_source}: {exc}"
+                                            )
+                                            job.failure_infos.append(info)
+                                            job.fatal_abort = True
+                                            break
+                                        if d_attempt + 1 < max_transient_attempts and (
+                                            info.category in _TRANSIENT_CATEGORIES
+                                            or _is_transient_error(exc)
+                                        ):
+                                            _cancellable_sleep(
+                                                random.uniform(0.4, 1.0)
+                                                * (d_attempt + 1),
+                                                cancel_cb=_is_cancelled,
+                                            )
+                                            continue
+                                        job.errors.append(
+                                            f"{job.current_source}[#{c_idx + 1}]: {exc}"
+                                        )
+                                        job.failure_infos.append(info)
+                                        break
+
+                            if job.fatal_abort or job.sc_searched:
+                                return None
+
+                            # Fallback to SoundCloud search inline
+                            job.sc_searched = True
+                            job.current_source = "scsearch3"
+                            job.source_blocked = False
+                            sc_plan = dl.search_source_with_retries(
+                                job.track,
+                                "scsearch3",
+                                cancel_cb=_is_cancelled,
+                                tracker=job.tracker,
+                                tempdir=job.tempdir,
+                            )
+                            job.total_attempts += sc_plan.attempts
+                            job.errors.extend(sc_plan.errors)
+                            job.failure_infos.extend(sc_plan.failure_infos)
+                            if sc_plan.fatal_abort:
+                                job.fatal_abort = True
+                                return None
+                            job.ranked = list(sc_plan.ranked)
+                            job.next_cand_idx = 0
+                        return None
+
+                    def _stage_track_worker() -> None:
+                        nonlocal active_track_workers, cancelled, fatal_exc
+                        try:
+                            while not _is_cancelled():
+                                with job_iter_lock:
+                                    nxt = next(job_iter, None)
+                                if nxt is None:
+                                    break
+                                s_idx, k, tr = nxt
+                                label = tr.display_label
+                                tracker = _make_job_tracker(s_idx, label, tr)
+                                job = _PipelineJob(
+                                    slot_idx=s_idx,
+                                    key=k,
+                                    track=tr,
+                                    label=label,
+                                    tracker=tracker,
+                                )
+                                with state_lock:
+                                    active_map[s_idx] = ActiveDownloadItem(
+                                        label=label,
+                                        percent=2.0,
+                                        stage="searching",
+                                        detail="Searching YouTube…",
+                                    )
+                                _publish_download_state(force=True)
+                                try:
+                                    plan = dl.search_source_with_retries(
+                                        tr,
+                                        "ytsearch5",
+                                        cancel_cb=_is_cancelled,
+                                        tracker=tracker,
+                                    )
+                                except (
+                                    SpotifyImportCancelled,
+                                    DownloadCancelledError,
+                                    SpotifyCancelledError,
+                                ):
+                                    abort_event.set()
+                                    cancelled = True
+                                    with state_lock:
+                                        active_map.pop(s_idx, None)
+                                    break
+                                except Exception as exc:
+                                    _finish_job_failed(job, exc)
+                                    continue
+
+                                job.yt_plan = plan
+                                job.total_attempts += plan.attempts
+                                job.errors.extend(plan.errors)
+                                job.failure_infos.extend(plan.failure_infos)
+                                job.ranked = list(plan.ranked)
+                                job.fatal_abort = plan.fatal_abort
+
+                                if job.fatal_abort:
+                                    _finish_job_failed(job)
+                                    continue
+
+                                td_path = tempfile.mkdtemp(
+                                    prefix=".mp3play-", dir=dl.music_dir
+                                )
+                                job.tempdir = td_path
+                                with tempdir_lock:
+                                    created_tempdirs.add(td_path)
+                                try:
+                                    artifact = _acquire_raw_artifact(job)
+                                except (
+                                    SpotifyImportCancelled,
+                                    DownloadCancelledError,
+                                    SpotifyCancelledError,
+                                ):
+                                    abort_event.set()
+                                    cancelled = True
+                                    _cleanup_job_tempdir(job)
+                                    with state_lock:
+                                        active_map.pop(job.slot_idx, None)
+                                    break
+                                except Exception as exc:
+                                    _finish_job_failed(job, exc)
+                                    continue
+
+                                if artifact is None:
+                                    _finish_job_failed(job)
+                                    continue
+
+                                if not _q_put(post_q, (job, artifact)):
+                                    if artifact.cover_future is not None:
+                                        artifact.cover_future.cancel()
+                                    _cleanup_job_tempdir(job)
+                                    with state_lock:
+                                        active_map.pop(job.slot_idx, None)
+                                    cancelled = True
+                                    break
+                        except (
+                            SpotifyImportCancelled,
+                            DownloadCancelledError,
+                            SpotifyCancelledError,
+                        ):
+                            abort_event.set()
+                            cancelled = True
+                        except BaseException as exc:
+                            abort_event.set()
+                            with stage_lock:
+                                if fatal_exc is None:
+                                    fatal_exc = exc
+                        finally:
+                            dl.release_thread_ydl()
+                            push_sentinels = False
+                            with stage_lock:
+                                active_track_workers -= 1
+                                if active_track_workers == 0:
+                                    push_sentinels = True
+                            if push_sentinels:
+                                for _ in range(post_workers):
+                                    if not _q_put(post_q, None):
+                                        break
+
+                    def _stage3_post_worker() -> None:
+                        nonlocal cancelled, fatal_exc
+                        try:
+                            while True:
+                                ok_get, item = _q_get(post_q)
+                                if not ok_get:
+                                    cancelled = True
+                                    break
+                                if item is None:
+                                    break
+                                job, artifact = item
+                                while True:
+                                    try:
+                                        final_path = dl.finalize_raw_artifact(
+                                            artifact,
+                                            cancel_cb=_is_cancelled,
+                                            tracker=job.tracker,
+                                        )
+                                        _finish_job_ok(job, final_path)
+                                        if _is_cancelled():
+                                            raise SpotifyImportCancelled(
+                                                "Spotify import cancelled"
+                                            )
+                                        break
+                                    except (
+                                        SpotifyImportCancelled,
+                                        DownloadCancelledError,
+                                        SpotifyCancelledError,
+                                    ):
+                                        abort_event.set()
+                                        cancelled = True
+                                        if artifact.cover_future is not None:
+                                            artifact.cover_future.cancel()
+                                        _cleanup_job_tempdir(job)
+                                        with state_lock:
+                                            active_map.pop(job.slot_idx, None)
+                                        return
+                                    except DownloadError as exc:
+                                        if _is_cancelled():
+                                            abort_event.set()
+                                            cancelled = True
+                                            _cleanup_job_tempdir(job)
+                                            with state_lock:
+                                                active_map.pop(job.slot_idx, None)
+                                            return
+                                        info = classify_download_error(exc)
+                                        if job.tempdir:
+                                            dl._clear_tempdir(job.tempdir)
+                                        job.errors.append(
+                                            f"{job.current_source}[#{max(1, job.next_cand_idx)}]: {exc}"
+                                        )
+                                        job.failure_infos.append(info)
+                                        if info.category in _FATAL_LOCAL_CATEGORIES:
+                                            job.fatal_abort = True
+                                            _finish_job_failed(job)
+                                            break
+                                        if (
+                                            info.category
+                                            in _CANDIDATE_FALLBACK_CATEGORIES
+                                            and not job.fatal_abort
+                                            and job.tempdir is not None
+                                        ):
+                                            try:
+                                                next_art = _acquire_raw_artifact(job)
+                                            except (
+                                                SpotifyImportCancelled,
+                                                DownloadCancelledError,
+                                                SpotifyCancelledError,
+                                            ):
+                                                abort_event.set()
+                                                cancelled = True
+                                                _cleanup_job_tempdir(job)
+                                                with state_lock:
+                                                    active_map.pop(job.slot_idx, None)
+                                                return
+                                            except Exception as fb_exc:
+                                                _finish_job_failed(job, fb_exc)
+                                                break
+                                            if next_art is not None:
+                                                artifact = next_art
+                                                continue
+                                        _finish_job_failed(job)
+                                        break
+                                    except Exception as exc:
+                                        _finish_job_failed(job, exc)
+                                        break
+                        except (
+                            SpotifyImportCancelled,
+                            DownloadCancelledError,
+                            SpotifyCancelledError,
+                        ):
+                            abort_event.set()
+                            cancelled = True
+                        except BaseException as exc:
+                            abort_event.set()
+                            with stage_lock:
+                                if fatal_exc is None:
+                                    fatal_exc = exc
+                        finally:
+                            dl.release_thread_ydl()
+
+                    track_exec = ThreadPoolExecutor(
+                        max_workers=effective_workers,
+                        thread_name_prefix="mp3play-track",
+                    )
+                    post_exec = ThreadPoolExecutor(
+                        max_workers=post_workers,
+                        thread_name_prefix="mp3play-post",
+                    )
+                    try:
+                        track_futs = [
+                            track_exec.submit(_stage_track_worker)
+                            for _ in range(effective_workers)
+                        ]
+                        post_futs = [
+                            post_exec.submit(_stage3_post_worker)
+                            for _ in range(post_workers)
+                        ]
+                        for fut in (*track_futs, *post_futs):
+                            fut.result()
+                    finally:
+                        if cancelled or fatal_exc is not None or _is_cancelled():
+                            abort_event.set()
+                        track_exec.shutdown(wait=True, cancel_futures=True)
+                        post_exec.shutdown(wait=True, cancel_futures=True)
+                        while True:
+                            try:
+                                leftover = post_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if leftover is not None:
+                                _j, _art = leftover
+                                if _art.cover_future is not None:
+                                    _art.cover_future.cancel()
+                        with tempdir_lock:
+                            stale_dirs = list(created_tempdirs)
+                            created_tempdirs.clear()
+                        for stale in stale_dirs:
+                            shutil.rmtree(stale, ignore_errors=True)
+
+                    if cancelled or _is_cancelled():
+                        raise SpotifyImportCancelled("Spotify import cancelled")
+                    if fatal_exc is not None:
+                        raise fatal_exc
                 else:
                     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -1295,7 +1960,6 @@ def build_importer(
     download_missing: bool = True,
     supported_exts: tuple[str, ...] | None = None,
     progress_cb: Callable[[str], None] | None = None,
-    max_workers: int | None = None,
     cookies_from_browser: str | None = None,
     cookies_file: str | None = None,
 ) -> SpotifyImporter:
@@ -1311,7 +1975,6 @@ def build_importer(
             os.path.abspath(os.path.expanduser(os.fspath(xdg_cache_dir))),
             "library.sqlite3",
         )
-    resolved_workers = _resolve_workers(config, max_workers)
     resolved_cfb = (
         (cookies_from_browser or "").strip()
         or os.environ.get(_ENV_COOKIES_FROM_BROWSER, "").strip()
@@ -1332,7 +1995,6 @@ def build_importer(
         resolved_music,
         audio_format=config.download_format,
         audio_quality=config.download_quality,
-        concurrent_fragments=recommended_concurrent_fragments(resolved_workers),
         cookies_from_browser=resolved_cfb,
         cookies_file=resolved_cf,
     )
@@ -1341,7 +2003,7 @@ def build_importer(
         cache_path=cache_path,
         supported_exts=supported_exts or config.supported_exts,
     )
-    return SpotifyImporter(
+    importer = SpotifyImporter(
         resolved_music,
         resolver=resolver,
         downloader=downloader,
@@ -1350,5 +2012,7 @@ def build_importer(
         audio_format=config.download_format,
         audio_quality=config.download_quality,
         download_missing=download_missing,
-        max_workers=resolved_workers,
+        max_workers=None,
     )
+    importer._auto_fragment_scaling = True
+    return importer

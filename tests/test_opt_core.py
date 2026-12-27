@@ -40,11 +40,9 @@ from mp3play.config import (
 )
 from mp3play.models import (
     BUILTIN_EQ_PRESETS,
-    DEFAULT_DOWNLOAD_WORKERS,
     DEFAULT_SUPPORTED_EXTS,
     EQ_BAND_COUNT,
     EQ_BAND_FREQS,
-    MAX_DOWNLOAD_WORKERS,
     AudioSettings,
     Bookmark,
     LoopPoints,
@@ -161,7 +159,7 @@ class TestConfigOptimization(unittest.TestCase):
             "supported_exts": ["MP3", ".flac", "mp3", "", 123],
             "download_format": ".OPUS ",
             "download_quality": "256k",
-            "download_workers": 999,
+            "download_workers": 999,  # legacy key ignored cleanly
             "spotify_client_id": "  cid  ",
             "spotify_client_secret": "   ",
         }
@@ -181,12 +179,13 @@ class TestConfigOptimization(unittest.TestCase):
         self.assertEqual(cfg.supported_exts, (".mp3", ".flac"))
         self.assertEqual(cfg.download_format, "opus")
         self.assertEqual(cfg.download_quality, "256")
-        self.assertEqual(cfg.download_workers, MAX_DOWNLOAD_WORKERS)
+        self.assertFalse(hasattr(cfg, "download_workers"))
         self.assertEqual(cfg.spotify_client_id, "cid")
         self.assertEqual(cfg.spotify_client_secret, "")
 
-        # to_dict validates & isolates mutable lists
+        # to_dict validates & isolates mutable lists, and omits removed download_workers
         d = ConfigManager.to_dict(cfg)
+        self.assertNotIn("download_workers", d)
         self.assertEqual(d["supported_exts"], [".mp3", ".flac"])
         d["eq_bands"][0] = -99.0
         self.assertNotEqual(cfg.eq_bands[0], -99.0)
@@ -199,7 +198,7 @@ class TestConfigOptimization(unittest.TestCase):
 
     def test_config_save_skips_redundant_writes_and_detects_external_changes(self) -> None:
         cm = ConfigManager(self.xdg)
-        cfg = AppConfig(theme="dracula", volume=0.65, download_workers=6)
+        cfg = AppConfig(theme="dracula", volume=0.65)
 
         # First save creates file with 0o600 permissions
         out_path = cm.save(cfg)
@@ -551,7 +550,6 @@ class TestCLIOptimization(unittest.TestCase):
                     xdg_paths=xdg,
                     music_dir=str(root),
                     download_missing=False,
-                    download_workers=6,
                     warn_cb=lambda _m: None,
                     progress_cb=lambda _m: None,
                 )

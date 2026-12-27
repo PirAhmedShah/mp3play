@@ -385,10 +385,9 @@ class TestAppOptimizationInvariants(unittest.TestCase):
                 music_dir="/tmp",
                 download_missing=True,
                 supported_exts=(".mp3",),
-                max_workers=6,
             )
             self.assertEqual(res, "FAKE_IMPORTER")
-            self.assertEqual(called[0]["max_workers"], 6)
+            self.assertNotIn("max_workers", called[0])
 
     def test_spotify_failed_songs_reasons_and_retry_decision_flow(self) -> None:
         from mp3play.spotify import SpotifyTrack
@@ -689,8 +688,6 @@ class TestCommandsAndInputOptimizations(unittest.TestCase):
                     "cli_id_9876",
                     "--spotify-client-secret",
                     "cli_sec_5432",
-                    "-j",
-                    "3",
                     "--save-auth",
                 ],
                 xdg_paths=xdg,
@@ -699,14 +696,13 @@ class TestCommandsAndInputOptimizations(unittest.TestCase):
             )
             self.assertEqual(rc, 0, msg=cli_err.getvalue())
             self.assertIn("browser:firefox (config)", cli_out.getvalue())
-            self.assertIn("workers    : 3", cli_out.getvalue())
+            self.assertNotIn("workers", cli_out.getvalue())
             self.assertNotIn("cli_sec_5432", cli_out.getvalue())
 
             cfg_cli = ConfigManager(xdg).load()
             self.assertEqual(cfg_cli.ytdlp_cookies_from_browser, "firefox")
             self.assertEqual(cfg_cli.ytdlp_cookies_file, str(cookie_file))
             self.assertEqual(cfg_cli.spotify_client_id, "cli_id_9876")
-            self.assertEqual(cfg_cli.download_workers, 3)
 
             cli_out2 = io.StringIO()
             rc2 = cli_main(["--auth-clear", "all"], xdg_paths=xdg, stream=cli_out2, stderr=cli_err)

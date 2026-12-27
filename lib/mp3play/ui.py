@@ -111,11 +111,90 @@ _LEVEL_COLORS: dict[str, str] = {
 }
 _ACTIVE_STAGE_META: dict[str, tuple[str, str]] = {
     "searching": ("⌕", "warning"),
+    "resolving": ("⋯", "warning"),
     "downloading": ("↓", "info"),
     "converting": ("⚙", "accent"),
     "tagging": ("⚙", "secondary"),
     "done": ("✔", "success"),
 }
+_EIGHTH_BLOCKS: tuple[str, ...] = (" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█")
+_STAGE_DISPLAY_PRIORITY: dict[str, int] = {
+    "converting": 0,
+    "tagging": 0,
+    "downloading": 1,
+    "resolving": 2,
+    "searching": 3,
+}
+
+
+def _format_speed_short(bps: float | None) -> str:
+    if bps is None:
+        return ""
+    try:
+        v = float(bps)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(v) or v <= 0.0:
+        return ""
+    if v >= 1_048_576.0:
+        return f"{v / 1_048_576.0:.1f} MB/s"
+    if v >= 1024.0:
+        return f"{v / 1024.0:.0f} KB/s"
+    return f"{int(v)} B/s"
+
+
+def _summarize_active_stages(
+    active_items: Sequence[Any],
+) -> tuple[tuple[int, int, int, int], str, str]:
+    n_search = 0
+    n_resolve = 0
+    n_dl = 0
+    n_post = 0
+    total_bps = 0.0
+    for item in active_items:
+        stg = getattr(item, "stage", "")
+        if stg == "searching":
+            n_search += 1
+        elif stg == "resolving":
+            n_resolve += 1
+        elif stg == "downloading":
+            n_dl += 1
+        else:
+            n_post += 1
+        sp = getattr(item, "speed_bps", None)
+        if isinstance(sp, (int, float)) and math.isfinite(sp) and sp > 0.0:
+            total_bps += float(sp)
+    speed_txt = _format_speed_short(total_bps) if total_bps > 0.0 else ""
+    parts: list[str] = []
+    if n_search:
+        parts.append(f"{n_search} search")
+    if n_resolve:
+        parts.append(f"{n_resolve} resolve")
+    if n_dl:
+        parts.append(f"{n_dl} dl ({speed_txt})" if speed_txt else f"{n_dl} dl")
+    if n_post:
+        parts.append(f"{n_post} tag")
+    return (n_search, n_resolve, n_dl, n_post), speed_txt, " · ".join(parts)
+
+
+def _select_visible_active_items(
+    active_items: Sequence[Any], limit: int
+) -> tuple[list[Any], int]:
+    if limit <= 0 or not active_items:
+        return [], len(active_items)
+    n = len(active_items)
+    if n <= limit:
+        return list(active_items), 0
+    indexed = list(enumerate(active_items))
+    indexed.sort(
+        key=lambda pair: (
+            _STAGE_DISPLAY_PRIORITY.get(getattr(pair[1], "stage", ""), 4),
+            -_clamp_percent(getattr(pair[1], "percent", 0.0)),
+            pair[0],
+        )
+    )
+    chosen = [item for _, item in indexed[:limit]]
+    return chosen, n - len(chosen)
 _SPOTIFY_BADGE_MAP: dict[str, tuple[str, str]] = {
     "downloaded": ("[NEW]", "success"),
     "existing": ("[LOCAL]", "info"),
@@ -149,7 +228,7 @@ _HELP_RIGHT_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "PLAYLIST & SPOTIFY",
         (
-            ("spotify [url|format|retry]", "Import, format, workers, retry"),
+            ("spotify [url|format|retry]", "Import, format, quality, retry"),
             ("auth [status|browser|cookies]", "YouTube & Spotify auth"),
             ("add [-r] <path|url> / rm", "Edit playlist live"),
             ("queue / sort / filter", "Queue, sort, live filter"),
@@ -1379,6 +1458,31 @@ class TerminalRenderer:
         return self._render_progress_bar_quantized(
             w, show_knob, filled_count, knob_pos, a_idx, b_idx
         )
+
+    def _render_granular_bar(self, frac: float, width: int) -> str:
+        """Render a sub-cell 8x-precision progress bar using Unicode eighth blocks."""
+        self._sync_style_caches()
+        w = max(4, width)
+        f = _clamp01(frac)
+        total_eighths = int(round(f * w * 8))
+        full = min(w, total_eighths // 8)
+        rem = 0 if full >= w else (total_eighths % 8)
+        empty = max(0, w - full - (1 if rem > 0 else 0))
+
+        plain = self.style.capability == ColorCapability.NONE
+        if plain:
+            mid = _EIGHTH_BLOCKS[rem] if rem > 0 else ""
+            return ("█" * full) + mid + ("░" * empty)
+
+        tbl = self._get_progress_bar_table(w, False)
+        out_parts: list[str] = []
+        if full > 0:
+            out_parts.append(tbl.filled_prefixes[full])
+        if rem > 0:
+            out_parts.append(self.style.paint(_EIGHTH_BLOCKS[rem], fg="accent"))
+        if empty > 0:
+            out_parts.append(tbl.empty_runs[empty])
+        return "".join(out_parts)
 
     def _render_input_widget(
         self,
@@ -3248,10 +3352,24 @@ class TerminalRenderer:
                 except (TypeError, ValueError):
                     overall_pct = None
             active_items = snapshot.spotify_active_downloads
-            avail_active_max = max(0, inner_h - (2 if overall_pct is not None else 1))
+            stage_counts, agg_speed_txt, stage_summary_txt = _summarize_active_stages(active_items)
+            show_stage_row = bool(stage_summary_txt) and inner_h >= 4
+            header_rows_est = 1 + (1 if overall_pct is not None else 0) + (1 if show_stage_row else 0)
+            avail_active_max = max(0, inner_h - header_rows_est)
+            if len(active_items) > avail_active_max and avail_active_max >= 2:
+                vis_cap_est = avail_active_max - 1
+            else:
+                vis_cap_est = avail_active_max
+            vis_active_est, _ = _select_visible_active_items(active_items, vis_cap_est)
             vis_active_key = tuple(
-                (item.label, _clamp_percent(item.percent), item.stage)
-                for item in active_items[:avail_active_max]
+                (
+                    item.label,
+                    _clamp_percent(item.percent),
+                    item.stage,
+                    getattr(item, "detail", ""),
+                    _format_speed_short(getattr(item, "speed_bps", None)),
+                )
+                for item in vis_active_est
             )
             panel_key = (
                 width,
@@ -3262,6 +3380,8 @@ class TerminalRenderer:
                 prog,
                 overall_pct,
                 len(active_items),
+                stage_counts,
+                agg_speed_txt,
                 vis_active_key,
             )
         else:
@@ -3340,13 +3460,28 @@ class TerminalRenderer:
                             )
                         )
                     else:
-                        rows.append(
-                            " "
-                            + self.style.paint(
-                                "▸ Waiting for a Spotify track, album, or playlist link…",
-                                fg="warning",
+                        is_tl = False
+                        if snapshot.input_buffer.strip().strip("\"'").lower().endswith(".json"):
+                            from .tracklist import is_tracklist_file
+
+                            is_tl = is_tracklist_file(snapshot.input_buffer)
+                        if is_tl:
+                            rows.append(
+                                " "
+                                + self.style.paint(
+                                    "✔ Valid mp3play tracklist file — press Enter to import",
+                                    fg="success",
+                                    bold=True,
+                                )
                             )
-                        )
+                        else:
+                            rows.append(
+                                " "
+                                + self.style.paint(
+                                    "▸ Waiting for a Spotify link or .mp3play.json tracklist…",
+                                    fg="warning",
+                                )
+                            )
                 else:
                     rows.append(
                         " "
@@ -3412,9 +3547,7 @@ class TerminalRenderer:
                 if inner_w >= 28:
                     pct_txt = f"{pct_int:3d}% est."
                     bar_w = max(4, inner_w - len("Overall ") - len(pct_txt) - 1)
-                    bar_s = self._render_progress_bar(
-                        overall_pct / 100.0, bar_w, show_knob=False
-                    )
+                    bar_s = self._render_granular_bar(overall_pct / 100.0, bar_w)
                     rows.append(
                         " "
                         + self.style.paint("Overall ", fg="muted", bold=True)
@@ -3430,26 +3563,55 @@ class TerminalRenderer:
                         )
                     )
 
+            if show_stage_row and len(rows) < inner_h:
+                rows.append(
+                    " "
+                    + self.style.paint("Stages: ", fg="muted")
+                    + self.style.paint(
+                        truncate_cells(stage_summary_txt, max(4, inner_w - 8)),
+                        fg="text_dim",
+                    )
+                )
+
             if active_items and len(rows) < inner_h:
                 avail_active = inner_h - len(rows)
                 if len(active_items) > avail_active and avail_active >= 2:
-                    visible_active = active_items[: avail_active - 1]
-                    hidden_count = len(active_items) - len(visible_active)
+                    visible_active, hidden_count = _select_visible_active_items(
+                        active_items, avail_active - 1
+                    )
                 else:
-                    visible_active = active_items[:avail_active]
-                    hidden_count = 0
+                    visible_active, hidden_count = _select_visible_active_items(
+                        active_items, avail_active
+                    )
 
                 for item in visible_active:
                     icon, icon_fg = _ACTIVE_STAGE_META.get(item.stage, ("↓", "info"))
                     item_pct = _clamp_percent(item.percent)
                     pct_str = f"{int(round(item_pct)):3d}%"
+                    sp_txt = _format_speed_short(getattr(item, "speed_bps", None))
+                    det_txt = str(getattr(item, "detail", "") or "").strip()
+                    note_txt = ""
+                    if inner_w >= 64:
+                        if sp_txt:
+                            note_txt = sp_txt
+                        elif det_txt and not det_txt.endswith("%"):
+                            note_txt = truncate_cells(det_txt, 22)
                     if inner_w >= 44:
                         mini_w = 12 if inner_w >= 64 else 8
-                        bar_s = self._render_progress_bar(
-                            item_pct / 100.0, mini_w, show_knob=False
-                        )
-                        right_s = bar_s + " " + self.style.paint(pct_str, fg="secondary", bold=True)
-                        right_w = mini_w + 1 + len(pct_str)
+                        bar_s = self._render_granular_bar(item_pct / 100.0, mini_w)
+                        if note_txt:
+                            note_w = _plain_width(note_txt)
+                            right_s = (
+                                self.style.paint(note_txt, fg="muted")
+                                + " "
+                                + bar_s
+                                + " "
+                                + self.style.paint(pct_str, fg="secondary", bold=True)
+                            )
+                            right_w = note_w + 1 + mini_w + 1 + len(pct_str)
+                        else:
+                            right_s = bar_s + " " + self.style.paint(pct_str, fg="secondary", bold=True)
+                            right_w = mini_w + 1 + len(pct_str)
                         label_w = max(4, inner_w - right_w - 4)
                     else:
                         right_s = self.style.paint(pct_str, fg="secondary", bold=True)

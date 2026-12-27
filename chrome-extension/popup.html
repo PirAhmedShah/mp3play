@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>mp3play Spotify Importer</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div class="brand">
+          <span class="dot" aria-hidden="true"></span>
+          <span class="title">mp3play</span>
+          <span class="subtitle">Spotify Importer</span>
+        </div>
+        <span id="host-pill" class="pill pill-muted" title="Chrome Native Messaging status">
+          Checking host…
+        </span>
+      </header>
+
+      <section id="page-card" class="card">
+        <div class="page-meta">
+          <span id="page-kind" class="badge">SPOTIFY</span>
+          <span id="page-count" class="count"></span>
+        </div>
+        <div id="page-title" class="page-title">Checking current tab…</div>
+        <div id="page-hint" class="page-hint"></div>
+      </section>
+
+      <section id="progress-box" class="progress-box hidden">
+        <div class="progress-top">
+          <span id="progress-label">Reading tracks…</span>
+          <span id="progress-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+      </section>
+
+      <label class="option-row">
+        <input type="checkbox" id="opt-no-download" />
+        <span>Local matches only (<code>--no-download</code>)</span>
+      </label>
+
+      <div class="actions">
+        <button id="btn-send" class="btn btn-primary" disabled>
+          Read All &amp; Open mp3play TUI
+        </button>
+        <div class="secondary-row">
+          <button id="btn-save" class="btn btn-secondary" disabled>
+            Save .mp3play.json
+          </button>
+          <button id="btn-cancel" class="btn btn-danger hidden">
+            Cancel
+          </button>
+        </div>
+      </div>
+
+      <div id="status-box" class="status hidden"></div>
+
+      <div id="setup-box" class="setup-box hidden">
+        <div class="setup-title">One-time Native Host Setup (no background daemon):</div>
+        <code id="setup-cmd" class="setup-cmd">./chrome-extension/install-native-host.sh</code>
+      </div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

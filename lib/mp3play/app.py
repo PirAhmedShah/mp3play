@@ -44,12 +44,10 @@ from .models import (
     BUILTIN_EQ_PRESETS,
     DEFAULT_DOWNLOAD_FORMAT,
     DEFAULT_DOWNLOAD_QUALITY,
-    DEFAULT_DOWNLOAD_WORKERS,
     DOWNLOAD_FORMATS,
     DOWNLOAD_QUALITIES,
     EQ_BAND_COUNT,
     EQ_BAND_LABELS,
-    MAX_DOWNLOAD_WORKERS,
     ActiveDownloadItem,
     AppConfig,
     AudioSettings,
@@ -146,6 +144,16 @@ def _parse_spotify_url(text: str) -> tuple[str, str] | None:
     return parse_spotify_url(text)
 
 
+def _is_tracklist_file(text: str) -> bool:
+    from .tracklist import is_tracklist_file
+
+    return is_tracklist_file(text)
+
+
+def _is_import_source(text: str) -> bool:
+    return _is_spotify_url(text) or _is_tracklist_file(text)
+
+
 def build_importer(*args: Any, **kwargs: Any) -> Any:
     """Lazy module-level wrapper around ``spotify_import.build_importer`` (preserves mock hooks)."""
     from .spotify_import import build_importer as _build_importer
@@ -203,32 +211,6 @@ def _format_quality_label(quality: str) -> str:
     return q
 
 
-def _clamp_download_workers(value: Any, fallback: int = DEFAULT_DOWNLOAD_WORKERS) -> int:
-    if isinstance(value, bool):
-        return max(1, min(MAX_DOWNLOAD_WORKERS, fallback))
-    try:
-        num = int(value)
-    except (TypeError, ValueError):
-        return max(1, min(MAX_DOWNLOAD_WORKERS, fallback))
-    return max(1, min(MAX_DOWNLOAD_WORKERS, num))
-
-
-def _resolve_initial_download_workers(explicit: int | None, config: AppConfig) -> int:
-    if explicit is not None:
-        return _clamp_download_workers(explicit)
-    raw_env = os.environ.get("MP3PLAY_DOWNLOAD_WORKERS", "").strip()
-    if raw_env:
-        try:
-            env_val = int(raw_env)
-        except ValueError:
-            env_val = 0
-        if env_val >= 1:
-            return min(MAX_DOWNLOAD_WORKERS, env_val)
-    return _clamp_download_workers(
-        getattr(config, "download_workers", DEFAULT_DOWNLOAD_WORKERS)
-    )
-
-
 def _build_app_importer(
     config: AppConfig,
     *,
@@ -236,31 +218,14 @@ def _build_app_importer(
     music_dir: str,
     download_missing: bool,
     supported_exts: tuple[str, ...],
-    max_workers: int,
 ) -> Any:
-    kwargs: dict[str, Any] = {
-        "xdg_cache_dir": xdg_cache_dir,
-        "music_dir": music_dir,
-        "download_missing": download_missing,
-        "supported_exts": supported_exts,
-    }
-    import inspect
-
-    try:
-        sig = inspect.signature(build_importer)
-        params = sig.parameters
-        accepts_max_workers = "max_workers" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-    except (TypeError, ValueError):
-        accepts_max_workers = True
-    if accepts_max_workers:
-        try:
-            return build_importer(config, max_workers=max_workers, **kwargs)
-        except TypeError as exc:
-            if "max_workers" not in str(exc):
-                raise
-    return build_importer(config, **kwargs)
+    return build_importer(
+        config,
+        xdg_cache_dir=xdg_cache_dir,
+        music_dir=music_dir,
+        download_missing=download_missing,
+        supported_exts=supported_exts,
+    )
 
 
 def _call_with_optional_status_cb(
@@ -323,8 +288,8 @@ class MP3PlayApp:
         save_session_on_exit: bool = True,
         music_dir: str | os.PathLike[str] | None = None,
         spotify_download_missing: bool = True,
-        download_workers: int | None = None,
         spotify_import_fn: Callable[..., ImportResult] | None = None,
+        initial_spotify_import: Sequence[str] | None = None,
     ) -> None:
         self.xdg_paths: XdgPaths = xdg_paths if xdg_paths is not None else XdgPaths()
         self.config_manager = ConfigManager(self.xdg_paths)
@@ -422,10 +387,12 @@ class MP3PlayApp:
         )
         self._music_dir: str = os.path.abspath(os.path.expanduser(raw_music_dir))
         self._spotify_download_missing: bool = bool(spotify_download_missing)
-        self._download_workers: int = _resolve_initial_download_workers(
-            download_workers, self.config
-        )
         self._spotify_import_fn = spotify_import_fn
+        self._initial_spotify_import: tuple[str, ...] = (
+            tuple(str(x) for x in initial_spotify_import)
+            if initial_spotify_import
+            else ()
+        )
         self._spotify_phase: str = "input"
         self._spotify_import_result: ImportResult | None = None
         self._spotify_last_failed_result: ImportResult | None = None
@@ -1525,8 +1492,10 @@ class MP3PlayApp:
         local_paths: list[str] = []
         spotify_urls: list[str] = []
         for raw in paths:
-            low = raw.strip().lower()
-            if low.startswith(("http://", "https://", "spotify:")) and _is_spotify_url(raw):
+            low = raw.strip().strip("\"'").lower()
+            if (
+                low.startswith(("http://", "https://", "spotify:")) and _is_spotify_url(raw)
+            ) or (low.endswith(".json") and _is_tracklist_file(raw)):
                 spotify_urls.append(raw)
             else:
                 local_paths.append(raw)
@@ -1701,22 +1670,6 @@ class MP3PlayApp:
     def spotify_download_missing(self) -> bool:
         with self._spotify_lock:
             return self._spotify_download_missing
-
-    @property
-    def download_workers(self) -> int:
-        with self._spotify_lock:
-            return self._download_workers
-
-    @download_workers.setter
-    def download_workers(self, value: int) -> None:
-        clamped = _clamp_download_workers(value, fallback=self._download_workers)
-        with self._spotify_lock:
-            self._download_workers = clamped
-            self.config.download_workers = clamped
-        try:
-            self.config_manager.save(self.config)
-        except Exception:
-            pass
 
     @property
     def download_format(self) -> str:
@@ -1923,13 +1876,13 @@ class MP3PlayApp:
         self.show_spotify_status()
 
     def spotify_import(self, url: str, mode: str = "prompt") -> None:
-        """Import a Spotify URL from NORMAL commands in prompt/add/replace mode."""
+        """Import a Spotify URL or .mp3play.json tracklist from NORMAL commands."""
         action = mode.strip().lower()
-        if action not in ("prompt", "add", "replace"):
+        if action not in ("prompt", "add", "replace", "auto"):
             raise ValueError(f"invalid Spotify import mode: {mode}")
-        if _parse_spotify_url(url) is None:
-            raise ValueError("not a valid Spotify track, album, or playlist link")
-        if action == "prompt" and self.is_tty and self.input_handler.mode != PlayerMode.SPOTIFY:
+        if not _is_import_source(url):
+            raise ValueError("not a valid Spotify link or .mp3play.json tracklist")
+        if action in ("prompt", "auto") and self.is_tty and self.input_handler.mode != PlayerMode.SPOTIFY:
             self.input_handler.set_mode(PlayerMode.SPOTIFY, self)
         self.start_spotify_import(url, action=action)
 
@@ -2017,19 +1970,15 @@ class MP3PlayApp:
             "yt_cookies_exists": yt_cookies_exists,
             "sp_authenticated": sp_ok,
             "sp_label": sp_label,
-            "workers": self._download_workers,
             "config_path": str(self.xdg_paths.config_file),
         }
 
     def show_auth_status(self) -> None:
         """Display YouTube (yt-dlp) and Spotify Web API authentication status."""
         info = self._auth_status_summary()
-        workers = info["workers"]
-        worker_warn = " ⚠ high" if workers > 8 else ""
         if self._is_dashboard_tty():
             self.say(
-                f"Auth · YT: {info['yt_label']} · Spotify: {info['sp_label']} · "
-                f"workers: {workers}{worker_warn}",
+                f"Auth · YT: {info['yt_label']} · Spotify: {info['sp_label']}",
                 "ok" if info["yt_authenticated"] else "info",
             )
             return
@@ -2037,7 +1986,6 @@ class MP3PlayApp:
             "Authentication Status:",
             f"  youtube    : {info['yt_label']}",
             f"  spotify    : {info['sp_label']}",
-            f"  workers    : {workers}{worker_warn}",
             f"  config     : {info['config_path']}",
             "  commands   : auth browser <firefox|chrome|...> | auth cookies <file> | auth spotify <id> <secret> | auth clear [target]",
         ]
@@ -2148,7 +2096,6 @@ class MP3PlayApp:
             music_disp = self._format_music_dir_display()
             mode_disp = self._format_spotify_mode_display()
             dl_enabled = self._spotify_download_missing
-            workers = self._download_workers
         auth_info = self._auth_status_summary()
         resolver_label = "Web API" if auth_info["sp_authenticated"] else "public embed"
         yt_auth_label = auth_info["yt_label"]
@@ -2161,7 +2108,7 @@ class MP3PlayApp:
         if self._is_dashboard_tty():
             self.say(
                 f"Spotify: {state_label} · dir {music_disp} · {mode_disp} · "
-                f"workers {workers} · {resolver_label} · YT auth: {yt_auth_label}",
+                f"{resolver_label} · YT auth: {yt_auth_label}",
                 "info",
             )
             return
@@ -2170,32 +2117,10 @@ class MP3PlayApp:
             f"  state      : {state_label}",
             f"  music_dir  : {music_disp}",
             f"  downloads  : {'enabled (' + mode_disp + ')' if dl_enabled else 'disabled (local-only)'}",
-            f"  workers    : {workers}",
             f"  metadata   : {resolver_label}",
             f"  yt auth    : {yt_auth_label}",
         ]
         self.print_block("\n".join(lines))
-
-    def set_spotify_workers(self, workers: int | None = None) -> None:
-        """Show or update parallel download worker concurrency (1..MAX_DOWNLOAD_WORKERS)."""
-        if workers is None:
-            self.say(
-                f"Spotify download workers: {self.download_workers} (1-{MAX_DOWNLOAD_WORKERS})",
-                "info",
-            )
-            return
-        if isinstance(workers, bool):
-            raise ValueError(f"download workers must be an integer (1-{MAX_DOWNLOAD_WORKERS})")
-        try:
-            raw = int(workers)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"download workers must be an integer (1-{MAX_DOWNLOAD_WORKERS})"
-            ) from exc
-        if raw < 1:
-            raise ValueError(f"download workers must be at least 1 (1-{MAX_DOWNLOAD_WORKERS})")
-        self.download_workers = raw
-        self.say(f"Spotify download workers: {self.download_workers}", "ok")
 
     def set_spotify_format(
         self, fmt: str | None = None, quality: str | None = None
@@ -2354,14 +2279,16 @@ class MP3PlayApp:
         action: str = "prompt",
     ) -> bool:
         urls = [url] if isinstance(url, str) else [str(u) for u in url]
-        if not urls or any(_parse_spotify_url(u) is None for u in urls):
-            err_msg = "not a valid Spotify track, album, or playlist link"
+        if not urls or any(not _is_import_source(u) for u in urls):
+            err_msg = "not a valid Spotify link or .mp3play.json tracklist"
             with self._spotify_lock:
                 self._spotify_error = err_msg
                 self._publish_spotify_state_locked()
             self.say(err_msg, "err")
             return False
-        act = action if action in ("prompt", "add", "replace") else "prompt"
+        act = action if action in ("prompt", "add", "replace", "auto") else "prompt"
+        all_tracklists = all(_is_tracklist_file(u) for u in urls)
+        init_status = "Loading tracklist…" if all_tracklists else "Resolving Spotify link…"
         self._cancel_spotify_progress_timer()
         with self._spotify_lock:
             if (
@@ -2377,7 +2304,7 @@ class MP3PlayApp:
             self._spotify_cancel_event = cancel_event
             self._spotify_phase = "working"
             self._spotify_import_result = None
-            self._spotify_progress_text = "Resolving Spotify link…"
+            self._spotify_progress_text = init_status
             self._spotify_overall_percent = None
             self._spotify_active_downloads = ()
             self._spotify_ui_dirty = False
@@ -2390,16 +2317,15 @@ class MP3PlayApp:
             self._publish_spotify_state_locked()
             music_dir = self._music_dir
             download_missing = self._spotify_download_missing
-            download_workers = self._download_workers
             thread = threading.Thread(
                 target=self._spotify_import_worker,
-                args=(tuple(urls), cancel_event, music_dir, download_missing, download_workers),
+                args=(tuple(urls), cancel_event, music_dir, download_missing),
                 name="mp3play-spotify-import",
                 daemon=True,
             )
             self._spotify_import_thread = thread
         self.input_handler.spotify_cursor = 0
-        self._set_spotify_status("Resolving Spotify link…", "info")
+        self._set_spotify_status(init_status, "info")
         thread.start()
         self._render_if_tty(force=True)
         return True
@@ -2529,7 +2455,6 @@ class MP3PlayApp:
         cancel_event: threading.Event,
         music_dir: str,
         download_missing: bool,
-        download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ) -> None:
         from .spotify_import import ImportResult, SpotifyImportCancelled
 
@@ -2563,7 +2488,6 @@ class MP3PlayApp:
                     music_dir=music_dir,
                     download_missing=download_missing,
                     supported_exts=self.config.supported_exts,
-                    max_workers=download_workers,
                 )
                 import_urls_fn = getattr(importer, "import_urls", None)
                 if len(urls) > 1 and callable(import_urls_fn):
@@ -2707,13 +2631,15 @@ class MP3PlayApp:
             self._spotify_preview = self._build_spotify_preview(result)
             self._spotify_summary = self._format_spotify_summary(result)
             self.input_handler.spotify_cursor = 0
+            has_failures = bool(getattr(result, "failures", None))
             if pending_action in ("add", "replace"):
                 auto_action = pending_action
+            elif pending_action == "auto" and not has_failures:
+                auto_action = "replace"
             else:
                 self._spotify_phase = "choice"
             self._publish_spotify_state_locked()
             summary = self._spotify_summary
-            has_failures = bool(getattr(result, "failures", None))
 
         if auto_action is not None:
             self.apply_spotify_import(auto_action)
@@ -2830,7 +2756,6 @@ class MP3PlayApp:
             self._publish_spotify_state_locked()
             music_dir = self._music_dir
             download_missing = self._spotify_download_missing
-            download_workers = self._download_workers
             thread = threading.Thread(
                 target=self._spotify_retry_worker,
                 args=(
@@ -2839,7 +2764,6 @@ class MP3PlayApp:
                     cancel_event,
                     music_dir,
                     download_missing,
-                    download_workers,
                 ),
                 name="mp3play-spotify-retry",
                 daemon=True,
@@ -2858,7 +2782,6 @@ class MP3PlayApp:
         cancel_event: threading.Event,
         music_dir: str,
         download_missing: bool,
-        download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
     ) -> None:
         from .spotify_import import SpotifyImportCancelled
 
@@ -2880,7 +2803,6 @@ class MP3PlayApp:
                 music_dir=music_dir,
                 download_missing=download_missing,
                 supported_exts=self.config.supported_exts,
-                max_workers=download_workers,
             )
             retry_fn = getattr(importer, "retry_failed", None)
             if not callable(retry_fn):
@@ -3900,7 +3822,7 @@ class MP3PlayApp:
 
     def run(self) -> int:
         """Start playback, enter the GLib MainLoop, and clean up on exit."""
-        if self.playlist.is_empty:
+        if self.playlist.is_empty and not self._initial_spotify_import:
             print("mp3play: no audio files found", file=sys.stderr)
             self.cleanup()
             return 1
@@ -3925,7 +3847,12 @@ class MP3PlayApp:
                 )
 
         try:
-            self.start_playback()
+            if not self.playlist.is_empty:
+                self.start_playback()
+            if self._initial_spotify_import:
+                if self.is_tty:
+                    self.input_handler.set_mode(PlayerMode.SPOTIFY, self)
+                self.start_spotify_import(self._initial_spotify_import, action="auto")
             if self.is_tty:
                 self._render_if_tty(force=True)
             tick_ms = self._desired_tick_ms()

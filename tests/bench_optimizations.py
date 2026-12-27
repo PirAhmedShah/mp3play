@@ -1376,7 +1376,6 @@ def bench_config(results: list[BenchResult]) -> None:
         "music_dir": "~/Music",
         "download_format": "opus",
         "download_quality": "320",
-        "download_workers": 4,
     }
 
     def _run_validate() -> int:

@@ -13,14 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 from .models import (
     BUILTIN_EQ_PRESETS,
-    DEFAULT_DOWNLOAD_WORKERS,
     DEFAULT_SUPPORTED_EXTS,
     DOWNLOAD_FORMATS,
     DOWNLOAD_QUALITIES,
     EQ_BAND_COUNT,
     EQ_MAX_DB,
     EQ_MIN_DB,
-    MAX_DOWNLOAD_WORKERS,
     AppConfig,
     Bookmark,
     RepeatMode,
@@ -331,7 +329,7 @@ def _coerce_float(val: Any, default: float, lo: float, hi: float) -> float:
     return f
 
 
-def _coerce_int(val: Any, default: int, lo: int, hi: int) -> int:
+def _coerce_int(val: Any, default: int, lo: int, hi: int | None = None) -> int:
     t = type(val)
     if t is int:
         v = val
@@ -341,7 +339,7 @@ def _coerce_int(val: Any, default: int, lo: int, hi: int) -> int:
         v = int(val)
     if v < lo:
         return lo
-    if v > hi:
+    if hi is not None and v > hi:
         return hi
     return v
 
@@ -474,7 +472,6 @@ def _clone_app_config(cfg: AppConfig) -> AppConfig:
         music_dir=cfg.music_dir,
         download_format=cfg.download_format,
         download_quality=cfg.download_quality,
-        download_workers=cfg.download_workers,
         spotify_client_id=cfg.spotify_client_id,
         spotify_client_secret=cfg.spotify_client_secret,
         ytdlp_cookies_from_browser=cfg.ytdlp_cookies_from_browser,
@@ -714,13 +711,6 @@ class ConfigManager:
             else _DEF_DOWNLOAD_QUALITY
         )
 
-        dwork_raw = raw_get("download_workers")
-        download_workers = (
-            _coerce_int(dwork_raw, DEFAULT_DOWNLOAD_WORKERS, 1, MAX_DOWNLOAD_WORKERS)
-            if dwork_raw is not None
-            else DEFAULT_DOWNLOAD_WORKERS
-        )
-
         cid_raw = raw_get("spotify_client_id")
         spotify_client_id = _coerce_str(cid_raw, "") if cid_raw is not None else ""
 
@@ -754,7 +744,6 @@ class ConfigManager:
             music_dir=music_dir,
             download_format=download_format,
             download_quality=download_quality,
-            download_workers=download_workers,
             spotify_client_id=spotify_client_id,
             spotify_client_secret=spotify_client_secret,
             ytdlp_cookies_from_browser=ytdlp_cookies_from_browser,
@@ -824,12 +813,6 @@ class ConfigManager:
             ),
             "download_quality": _coerce_download_quality(
                 config.download_quality, _DEF_DOWNLOAD_QUALITY
-            ),
-            "download_workers": _coerce_int(
-                config.download_workers,
-                DEFAULT_DOWNLOAD_WORKERS,
-                1,
-                MAX_DOWNLOAD_WORKERS,
             ),
             "spotify_client_id": _coerce_str(config.spotify_client_id, ""),
             "spotify_client_secret": _coerce_str(config.spotify_client_secret, ""),
