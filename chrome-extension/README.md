@@ -33,7 +33,7 @@ From the repository root:
 1. Open any Spotify playlist (even 500+ songs), album, or **Liked Songs** on `https://open.spotify.com/`.
 2. Click the **mp3play** extension icon.
 3. Click **Read All & Open mp3play TUI**.
-4. Your terminal opens straight into the `mp3play` dashboard TUI, downloads any missing tracks in parallel into `~/Music/`, and starts playing track 1 in exact playlist order.
+4. Your terminal opens straight into the `mp3play` dashboard TUI, downloads any missing tracks in parallel into `~/Music/`, and starts playing track 1 in exact playlist order. `mp3play` automatically discovers user-local JS runtimes (`node`/`deno`/`bun`/`qjs` from `.bashrc`/`.profile`/`.zshrc`, `nvm`, `fnm`, `volta`, `mise`, `asdf`, `pi-node`, etc.) even when launched from Chrome without an interactive shell `PATH`.
 
 ### Fallback without Native Messaging
 
@@ -44,3 +44,5 @@ mp3play --tui-import ~/Downloads/<playlist>.mp3play.json
 ```
 
 Or import it inside an already-running `mp3play` session via `spotify ~/Downloads/<playlist>.mp3play.json` or the `S` modal.
+
+See the main [README.md](../README.md) and [docs/spotify-import.md](../docs/spotify-import.md) for full player controls, formats, and troubleshooting.

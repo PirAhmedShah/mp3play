@@ -1966,6 +1966,282 @@ class TestStreamingPipelineAndFastYouTube(unittest.TestCase):
             set_thread_progress_cb(None)
             worker.shutdown()
 
+    def test_js_runtime_fallback_discovery_and_jsless_skip_guard(self) -> None:
+        from mp3play.downloader import _find_js_runtime_fallback
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) Static .bashrc PATH export (e.g. pi-node) works even when PATH lacks node
+            home_rc = root / "home_rc"
+            pi_bin = home_rc / ".local" / "share" / "pi-node" / "node-v22.23.2-linux-x64" / "bin"
+            pi_bin.mkdir(parents=True)
+            fake_node = pi_bin / "node"
+            fake_node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_node.chmod(0o755)
+            (home_rc / ".bashrc").write_text(
+                '# user node\nexport PATH="$HOME/.local/share/pi-node/node-v22.23.2-linux-x64/bin:$PATH"\n',
+                encoding="utf-8",
+            )
+            found_rc = _find_js_runtime_fallback("node", home_dir=str(home_rc))
+            self.assertEqual(found_rc, str(fake_node))
+
+            # 2) Version-manager glob without .bashrc picks newest semver (v22.10.0 > v20.11.0)
+            home_nvm = root / "home_nvm"
+            for ver in ("v20.11.0", "v22.2.0", "v22.10.0"):
+                nb = home_nvm / ".nvm" / "versions" / "node" / ver / "bin"
+                nb.mkdir(parents=True)
+                nf = nb / "node"
+                nf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                nf.chmod(0o755)
+            found_nvm = _find_js_runtime_fallback("node", home_dir=str(home_nvm))
+            self.assertEqual(
+                found_nvm,
+                str(home_nvm / ".nvm" / "versions" / "node" / "v22.10.0" / "bin" / "node"),
+            )
+
+            # 3) Explicit which_fn=None mock must NOT leak real host runtimes
+            with TrackDownloader(root / "m1", which_fn=lambda _n: None) as dl_mock:
+                self.assertEqual(dl_mock._detect_js_runtimes(), {})
+
+            # 4) Production fallback path detection + JS-less skip guard in _get_ydl_state
+            with (
+                mock.patch("shutil.which", return_value=None),
+                mock.patch(
+                    "mp3play.downloader._find_js_runtime_fallback",
+                    side_effect=lambda exe: str(fake_node) if exe == "node" else None,
+                ),
+            ):
+                with TrackDownloader(root / "m2", use_python_api=True) as dl_fb:
+                    self.assertEqual(
+                        dl_fb._detect_js_runtimes(),
+                        {"node": {"path": str(fake_node)}},
+                    )
+
+            with (
+                mock.patch("shutil.which", return_value=None),
+                mock.patch("mp3play.downloader._find_js_runtime_fallback", return_value=None),
+            ):
+                with TrackDownloader(root / "m3", use_python_api=True) as dl_nojs:
+                    st = dl_nojs._get_ydl_state()
+                    yt_ext = st.ydl.params.get("extractor_args", {}).get("youtube", {})
+                    self.assertEqual(yt_ext.get("skip"), ["translated_subs"])
+
+    def test_shared_player_js_sts_and_sigfuncs_single_flight_32_workers(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            player_downloads: list[str] = []
+            sts_extracts: list[str] = []
+            sig_stores: list[tuple[Any, ...]] = []
+            lock = threading.Lock()
+            payload = "/* fake 3.4MB player JS */ signatureTimestamp:20500"
+
+            class _FakeYtIE:
+                def __init__(self) -> None:
+                    self._code_cache: dict[str, str] = {}
+                    self._disk_data: dict[tuple[Any, ...], Any] = {}
+
+                def _player_js_cache_key(self, player_url: str) -> str:
+                    return "/".join(player_url.rsplit("/", 2)[-2:])
+
+                def _load_player(self, video_id: str, player_url: str, fatal: bool = True) -> str | None:
+                    with lock:
+                        player_downloads.append(player_url)
+                    time.sleep(0.02)
+                    if "fail" in player_url:
+                        return None
+                    self._code_cache[self._player_js_cache_key(player_url)] = payload
+                    return payload
+
+                def _extract_signature_timestamp(
+                    self, video_id: str, player_url: str, ytcfg: Any = None, fatal: bool = False
+                ) -> int | None:
+                    with lock:
+                        sts_extracts.append(player_url)
+                    code = self._load_player(video_id, player_url, fatal=fatal)
+                    return 20500 if code else None
+
+                def _load_player_data_from_cache(
+                    self, name: str, player_url: str, *cache_keys: Any, use_disk_cache: bool = False
+                ) -> Any:
+                    return self._disk_data.get((name, player_url, *cache_keys))
+
+                def _store_player_data_to_cache(
+                    self, data: Any, name: str, player_url: str, *cache_keys: Any, use_disk_cache: bool = False
+                ) -> None:
+                    with lock:
+                        sig_stores.append((name, player_url, *cache_keys))
+                    self._disk_data[(name, player_url, *cache_keys)] = list(data) if isinstance(data, list) else data
+
+            class _FakeYdlHolder:
+                def __init__(self, ie: _FakeYtIE) -> None:
+                    self._ie = ie
+
+                def get_info_extractor(self, key: str) -> Any:
+                    return self._ie if key == "Youtube" else None
+
+            with TrackDownloader(root, use_python_api=True) as dl:
+                ies = [_FakeYtIE() for _ in range(32)]
+                for ie in ies:
+                    dl._install_shared_ytcfg_cache(_FakeYdlHolder(ie))
+
+                url = "https://www.youtube.com/s/player/abc12345/tv-player-es6.js"
+
+                # 1) 32 concurrent _extract_signature_timestamp calls -> 1 STS extract + 1 player download
+                b1 = threading.Barrier(32)
+
+                def _call_sts(i: int) -> int | None:
+                    b1.wait(timeout=5.0)
+                    return ies[i]._extract_signature_timestamp(f"v{i}", url, ytcfg={}, fatal=False)
+
+                with ThreadPoolExecutor(max_workers=32) as pool:
+                    sts_vals = list(pool.map(_call_sts, range(32)))
+
+                self.assertEqual(sts_vals, [20500] * 32)
+                self.assertEqual(len(sts_extracts), 1)
+                self.assertEqual(len(player_downloads), 1)
+                self.assertTrue(all(len(ie._code_cache) == 0 for ie in ies))
+
+                # 2) 32 concurrent _load_player calls on a fresh URL -> 1 download + identical str object
+                url2 = "https://www.youtube.com/s/player/def67890/base.js"
+                b2 = threading.Barrier(32)
+
+                def _call_player(i: int) -> str | None:
+                    b2.wait(timeout=5.0)
+                    return ies[i]._load_player(f"v{i}", url2, fatal=True)
+
+                with ThreadPoolExecutor(max_workers=32) as pool:
+                    codes = list(pool.map(_call_player, range(32)))
+
+                self.assertEqual(sum(1 for u in player_downloads if u == url2), 1)
+                self.assertTrue(all(c is payload for c in codes))
+
+                # 3) sigfuncs shared in memory: only 1 upstream store + isolated list copies
+                for ie in ies:
+                    ie._store_player_data_to_cache([1, 2, 3], "sigfuncs", url, 106, use_disk_cache=True)
+                self.assertEqual(len(sig_stores), 1)
+                got_a = ies[0]._load_player_data_from_cache("sigfuncs", url, 106, use_disk_cache=True)
+                got_b = ies[1]._load_player_data_from_cache("sigfuncs", url, 106, use_disk_cache=True)
+                self.assertEqual(got_a, [1, 2, 3])
+                self.assertEqual(got_b, [1, 2, 3])
+                self.assertIsNot(got_a, got_b)
+
+                # 4) fatal=False leader failure does NOT cause a 32x serial retry storm
+                fail_url = "https://www.youtube.com/s/player/fail9999/base.js"
+                b3 = threading.Barrier(16)
+
+                def _call_fail(i: int) -> str | None:
+                    b3.wait(timeout=5.0)
+                    return ies[i]._load_player(f"v{i}", fail_url, fatal=False)
+
+                with ThreadPoolExecutor(max_workers=16) as pool:
+                    fail_res = list(pool.map(_call_fail, range(16)))
+                self.assertEqual(fail_res, [None] * 16)
+                self.assertEqual(sum(1 for u in player_downloads if u == fail_url), 1)
+
+            # 5) close() clears all shared player caches
+            self.assertEqual(len(dl._player_js_cache), 0)
+            self.assertEqual(len(dl._sts_cache), 0)
+            self.assertEqual(len(dl._player_data_cache), 0)
+
+    def test_extract_sem_paces_metadata_only_and_releases_before_download(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tr = SpotifyTrack("t1", "Song", ("Artist",), duration_ms=180_000)
+            cand = SearchCandidate(
+                "https://www.youtube.com/watch?v=abc12345678",
+                "Artist - Song",
+                "Artist",
+                180.0,
+                "ytsearch5",
+            )
+            in_extract = 0
+            max_in_extract = 0
+            in_download = 0
+            max_in_download = 0
+            cnt_lock = threading.Lock()
+            dl_barrier = threading.Barrier(6)
+
+            with TrackDownloader(root, use_python_api=True) as dl:
+                dl._extract_sem = threading.BoundedSemaphore(4)
+
+                def _make_state(idx: int) -> Any:
+                    work_dir = root / f"w{idx}"
+                    work_dir.mkdir(exist_ok=True)
+
+                    class _PacedYdl:
+                        def __init__(self) -> None:
+                            self.params: dict[str, Any] = {}
+
+                        def extract_info(self, _url: str, download: bool = False) -> dict[str, Any]:
+                            nonlocal in_extract, max_in_extract
+                            with cnt_lock:
+                                in_extract += 1
+                                if in_extract > max_in_extract:
+                                    max_in_extract = in_extract
+                            try:
+                                time.sleep(0.03)
+                                return {"duration": 180, "ext": "webm", "acodec": "opus"}
+                            finally:
+                                with cnt_lock:
+                                    in_extract -= 1
+
+                        def process_ie_result(self, _info: dict[str, Any], download: bool = True) -> dict[str, Any]:
+                            nonlocal in_download, max_in_download
+                            with cnt_lock:
+                                in_download += 1
+                                if in_download > max_in_download:
+                                    max_in_download = in_download
+                            try:
+                                if idx < 6:
+                                    # 6 simultaneous downloads (> sem cap 4) proves _extract_sem is released before download
+                                    dl_barrier.wait(timeout=5.0)
+                                out_f = work_dir / "source.webm"
+                                out_f.write_bytes(b"opus")
+                                return {
+                                    "duration": 180,
+                                    "ext": "webm",
+                                    "acodec": "opus",
+                                    "requested_downloads": [{"filepath": str(out_f), "acodec": "opus"}],
+                                }
+                            finally:
+                                with cnt_lock:
+                                    in_download -= 1
+
+                    return SimpleNamespace(
+                        ydl=_PacedYdl(),
+                        opts={},
+                        logger=SimpleNamespace(last_error=""),
+                        cancel_cb=None,
+                        progress_cb=None,
+                        gen=0,
+                    )
+
+                states = [_make_state(i) for i in range(12)]
+                tls = threading.local()
+
+                def _run_one(i: int) -> str:
+                    tls.idx = i
+                    raw_path, _acodec, _ver = dl._download_raw_api_with_meta(
+                        cand, str(root / f"w{i}"), track=tr
+                    )
+                    return raw_path
+
+                with (
+                    mock.patch("mp3play.downloader._is_real_ytdlp_cls", return_value=True),
+                    mock.patch.object(dl, "_get_ydl_state", side_effect=lambda: states[tls.idx]),
+                ):
+                    with ThreadPoolExecutor(max_workers=12) as pool:
+                        paths = list(pool.map(_run_one, range(12)))
+
+                self.assertEqual(len(paths), 12)
+                self.assertLessEqual(max_in_extract, 4)
+                self.assertGreaterEqual(max_in_download, 6)
+
 
 if __name__ == "__main__":
     unittest.main()

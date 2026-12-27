@@ -235,6 +235,144 @@ _INNERTUBE_USER_AGENT = (
 )
 _YTCFG_CACHE_TTL_SECS = 1800.0
 _YTCFG_UNCACHEABLE_CLIENTS = frozenset(("web_embedded",))
+_SHELL_RC_FILES = (".bashrc", ".profile", ".bash_profile", ".zshrc", ".zprofile")
+_SHELL_PATH_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?PATH\s*=\s*(.+?)\s*$")
+_VERSION_NUM_RE = re.compile(r"\d+")
+_PLAYER_JS_CACHE_MAX_ENTRIES = 4
+_MAX_CONCURRENT_EXTRACTS = 24
+
+
+def _emit_yt_thread_progress(stage: str, percent: float, detail: str) -> None:
+    """Best-effort emit resolving progress via yt_jsc's thread-local hook if already loaded."""
+    mod = sys.modules.get("mp3play.yt_jsc")
+    if mod is None:
+        return
+    emit_fn = getattr(mod, "_emit_thread_progress", None)
+    if callable(emit_fn):
+        try:
+            emit_fn(stage, percent, detail)
+        except Exception:
+            pass
+
+
+def _js_runtime_version_key(path: str) -> tuple[tuple[int, ...], str]:
+    nums = tuple(int(n) for n in _VERSION_NUM_RE.findall(path))
+    return (nums, path)
+
+
+def _scan_shell_rc_path_dirs(home: str) -> list[str]:
+    """Read-only static extraction of literal PATH directories from user shell rc files."""
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for rc_name in _SHELL_RC_FILES:
+        rc_path = os.path.join(home, rc_name)
+        try:
+            if not os.path.isfile(rc_path):
+                continue
+            with open(rc_path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read(65536)
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = _SHELL_PATH_ASSIGN_RE.match(line)
+            if not m:
+                continue
+            rhs = m.group(1).strip()
+            if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
+                rhs = rhs[1:-1]
+            else:
+                hash_idx = rhs.find("#")
+                if hash_idx != -1:
+                    rhs = rhs[:hash_idx].strip()
+                if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
+                    rhs = rhs[1:-1]
+            for raw_entry in rhs.split(os.pathsep):
+                entry = raw_entry.strip().strip("'\"")
+                if not entry:
+                    continue
+                if entry.startswith("~"):
+                    entry = home + entry[1:]
+                entry = entry.replace("${HOME}", home).replace("$HOME", home)
+                if "$" in entry or any(ch in entry for ch in ("`", ";", "|", "&")):
+                    continue
+                norm = os.path.normpath(entry)
+                if norm not in seen and os.path.isdir(norm):
+                    seen.add(norm)
+                    dirs.append(norm)
+    return dirs
+
+
+def _find_js_runtime_fallback(
+    exe_name: str, *, home_dir: str | None = None
+) -> str | None:
+    """Locate a JS runtime executable outside PATH (e.g. when launched from Chrome/GUI)."""
+    import glob
+
+    home = os.path.expanduser("~") if home_dir is None else os.path.abspath(home_dir)
+
+    def _is_exec(path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    for rc_dir in _scan_shell_rc_path_dirs(home):
+        cand = os.path.join(rc_dir, exe_name)
+        if _is_exec(cand):
+            return cand
+
+    exact_candidates: list[str] = [os.path.join(home, ".local", "bin", exe_name)]
+    glob_patterns: list[str] = []
+
+    if exe_name == "node":
+        exact_candidates.extend(
+            (
+                os.path.join(home, ".volta", "bin", "node"),
+                os.path.join(home, ".asdf", "shims", "node"),
+                os.path.join(home, ".local", "share", "mise", "shims", "node"),
+                os.path.join(home, ".mise", "shims", "node"),
+                os.path.join(home, ".n", "bin", "node"),
+            )
+        )
+        glob_patterns.extend(
+            (
+                os.path.join(home, ".local", "share", "pi-node", "node-*", "bin", "node"),
+                os.path.join(home, ".nvm", "versions", "node", "*", "bin", "node"),
+                os.path.join(home, ".fnm", "node-versions", "*", "installation", "bin", "node"),
+                os.path.join(
+                    home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin", "node"
+                ),
+            )
+        )
+    elif exe_name == "deno":
+        exact_candidates.extend(
+            (
+                os.path.join(home, ".deno", "bin", "deno"),
+                os.path.join(home, ".asdf", "shims", "deno"),
+                os.path.join(home, ".local", "share", "mise", "shims", "deno"),
+                os.path.join(home, ".mise", "shims", "deno"),
+            )
+        )
+    elif exe_name == "bun":
+        exact_candidates.append(os.path.join(home, ".bun", "bin", "bun"))
+
+    for cand in exact_candidates:
+        if _is_exec(cand):
+            return cand
+
+    for pattern in glob_patterns:
+        matches = [m for m in glob.glob(pattern) if _is_exec(m)]
+        if matches:
+            matches.sort(key=_js_runtime_version_key, reverse=True)
+            return matches[0]
+
+    if home_dir is None:
+        for sys_dir in ("/usr/local/bin", "/opt/homebrew/bin", "/snap/bin"):
+            cand = os.path.join(sys_dir, exe_name)
+            if _is_exec(cand):
+                return cand
+
+    return None
 _TRANSIENT_ERROR_RE = re.compile(
     r"\b(?:429|500|502|503|504|too many requests|timed?\s*out|"
     r"temporarily unavailable|connection reset|remote end closed|"
@@ -1855,6 +1993,14 @@ class TrackDownloader:
         self._ytcfg_lock = threading.Lock()
         self._ytcfg_cache: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
         self._ytcfg_inflight: dict[tuple[str, bool], threading.Event] = {}
+        self._player_cache_lock = threading.Lock()
+        self._player_js_cache: OrderedDict[str, str] = OrderedDict()
+        self._player_js_inflight: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._sts_cache: dict[str, int] = {}
+        self._sts_inflight: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._player_data_cache: dict[tuple[Any, ...], Any] = {}
+        self._extract_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_EXTRACTS)
+        self._js_runtimes_cache: dict[str, dict[str, str]] | None = None
 
         # Dedicated keep-alive session for direct YouTube InnerTube search.
         self._search_session_lock = threading.Lock()
@@ -1906,6 +2052,17 @@ class TrackDownloader:
             for ev in self._ytcfg_inflight.values():
                 ev.set()
             self._ytcfg_inflight.clear()
+        with self._player_cache_lock:
+            self._player_js_cache.clear()
+            self._sts_cache.clear()
+            self._player_data_cache.clear()
+            for ev, _box in self._player_js_inflight.values():
+                ev.set()
+            self._player_js_inflight.clear()
+            for ev, _box in self._sts_inflight.values():
+                ev.set()
+            self._sts_inflight.clear()
+        self._js_runtimes_cache = None
         with self._search_session_lock:
             search_sess = self._search_session
             self._search_session = None
@@ -1981,20 +2138,37 @@ class TrackDownloader:
 
     def _detect_js_runtimes(self) -> dict[str, dict[str, str]]:
         """Detect installed JS runtimes (deno/node/bun/quickjs) for yt-dlp EJS."""
+        if self._which is not None:
+            found: dict[str, dict[str, str]] = {}
+            for rt_name, exe_name in (
+                ("deno", "deno"),
+                ("node", "node"),
+                ("bun", "bun"),
+                ("quickjs", "qjs"),
+            ):
+                path = self._which(exe_name)
+                if path:
+                    found[rt_name] = {"path": str(path)}
+            return found
+
+        cached = self._js_runtimes_cache
+        if cached is not None:
+            return {k: dict(v) for k, v in cached.items()}
+
         import shutil
 
-        which_fn = self._which or shutil.which
-        found: dict[str, dict[str, str]] = {}
+        found = {}
         for rt_name, exe_name in (
             ("deno", "deno"),
             ("node", "node"),
             ("bun", "bun"),
             ("quickjs", "qjs"),
         ):
-            path = which_fn(exe_name)
+            path = shutil.which(exe_name) or _find_js_runtime_fallback(exe_name)
             if path:
                 found[rt_name] = {"path": str(path)}
-        return found
+        self._js_runtimes_cache = found
+        return {k: dict(v) for k, v in found.items()}
 
     def _ytdlp_js_cli_args(self) -> list[str]:
         """CLI flags enabling detected JS runtimes + EJS fallback when running real yt-dlp."""
@@ -2200,7 +2374,7 @@ class TrackDownloader:
         }
 
     def _install_shared_ytcfg_cache(self, ydl: Any) -> None:
-        """Cache static YouTube client configs (e.g. /tv) single-flight across worker threads."""
+        """Cache static YouTube configs, player JS, STS, and sigfuncs single-flight across workers."""
         get_ie = getattr(ydl, "get_info_extractor", None)
         if not callable(get_ie):
             return
@@ -2210,54 +2384,231 @@ class TrackDownloader:
             return
         if yt_ie is None:
             return
-        orig_dl = getattr(yt_ie, "_download_ytcfg", None)
-        if not callable(orig_dl) or getattr(orig_dl, "_mp3play_ytcfg_wrapped", False):
-            return
 
-        def _cached_download_ytcfg(client: str, video_id: str) -> Any:
-            client_s = str(client or "")
-            if not client_s or client_s in _YTCFG_UNCACHEABLE_CLIENTS:
-                return orig_dl(client, video_id)
-            is_auth = bool(getattr(yt_ie, "is_authenticated", False))
-            cache_key = (client_s, is_auth)
-            while True:
-                now = time.monotonic()
-                with self._ytcfg_lock:
-                    cached = self._ytcfg_cache.get(cache_key)
-                    if cached is not None and (now - cached[0]) < _YTCFG_CACHE_TTL_SECS:
-                        return copy.deepcopy(cached[1])
-                    inflight = self._ytcfg_inflight.get(cache_key)
-                    if inflight is None:
-                        inflight = threading.Event()
-                        self._ytcfg_inflight[cache_key] = inflight
-                        is_leader = True
-                    else:
-                        is_leader = False
-                if not is_leader:
-                    inflight.wait(timeout=30.0)
-                    now2 = time.monotonic()
+        def _player_key(player_url: Any) -> str:
+            if not player_url:
+                return ""
+            key_fn = getattr(yt_ie, "_player_js_cache_key", None)
+            if callable(key_fn):
+                try:
+                    val = key_fn(player_url)
+                    if val:
+                        return str(val)
+                except Exception:
+                    pass
+            return str(player_url)
+
+        orig_dl = getattr(yt_ie, "_download_ytcfg", None)
+        if callable(orig_dl) and not getattr(orig_dl, "_mp3play_ytcfg_wrapped", False):
+            def _cached_download_ytcfg(client: str, video_id: str) -> Any:
+                client_s = str(client or "")
+                if not client_s or client_s in _YTCFG_UNCACHEABLE_CLIENTS:
+                    return orig_dl(client, video_id)
+                is_auth = bool(getattr(yt_ie, "is_authenticated", False))
+                cache_key = (client_s, is_auth)
+                while True:
+                    now = time.monotonic()
                     with self._ytcfg_lock:
                         cached = self._ytcfg_cache.get(cache_key)
-                        if cached is not None and (now2 - cached[0]) < _YTCFG_CACHE_TTL_SECS:
+                        if cached is not None and (now - cached[0]) < _YTCFG_CACHE_TTL_SECS:
                             return copy.deepcopy(cached[1])
-                    continue
-                try:
-                    result = orig_dl(client, video_id)
-                    if isinstance(result, dict) and result:
+                        inflight = self._ytcfg_inflight.get(cache_key)
+                        if inflight is None:
+                            inflight = threading.Event()
+                            self._ytcfg_inflight[cache_key] = inflight
+                            is_leader = True
+                        else:
+                            is_leader = False
+                    if not is_leader:
+                        _emit_yt_thread_progress("resolving", 11.0, "Waiting for YouTube config…")
+                        inflight.wait(timeout=30.0)
+                        now2 = time.monotonic()
                         with self._ytcfg_lock:
-                            self._ytcfg_cache[cache_key] = (
-                                time.monotonic(),
-                                copy.deepcopy(result),
-                            )
-                        return copy.deepcopy(result)
-                    return result
-                finally:
-                    with self._ytcfg_lock:
-                        self._ytcfg_inflight.pop(cache_key, None)
-                        inflight.set()
+                            cached = self._ytcfg_cache.get(cache_key)
+                            if cached is not None and (now2 - cached[0]) < _YTCFG_CACHE_TTL_SECS:
+                                return copy.deepcopy(cached[1])
+                        continue
+                    try:
+                        _emit_yt_thread_progress("resolving", 11.0, "Fetching YouTube config…")
+                        result = orig_dl(client, video_id)
+                        if isinstance(result, dict) and result:
+                            with self._ytcfg_lock:
+                                self._ytcfg_cache[cache_key] = (
+                                    time.monotonic(),
+                                    copy.deepcopy(result),
+                                )
+                            return copy.deepcopy(result)
+                        return result
+                    finally:
+                        with self._ytcfg_lock:
+                            self._ytcfg_inflight.pop(cache_key, None)
+                            inflight.set()
 
-        setattr(_cached_download_ytcfg, "_mp3play_ytcfg_wrapped", True)
-        yt_ie._download_ytcfg = _cached_download_ytcfg
+            setattr(_cached_download_ytcfg, "_mp3play_ytcfg_wrapped", True)
+            yt_ie._download_ytcfg = _cached_download_ytcfg
+
+        orig_load_player = getattr(yt_ie, "_load_player", None)
+        if callable(orig_load_player) and not getattr(orig_load_player, "_mp3play_player_wrapped", False):
+            def _cached_load_player(video_id: Any, player_url: Any, fatal: bool = True) -> Any:
+                cache_key = _player_key(player_url)
+                if not cache_key:
+                    return orig_load_player(video_id, player_url, fatal=fatal)
+                with self._player_cache_lock:
+                    cached_code = self._player_js_cache.get(cache_key)
+                    if cached_code is not None:
+                        self._player_js_cache.move_to_end(cache_key)
+                        return cached_code
+                    inflight_entry = self._player_js_inflight.get(cache_key)
+                    if inflight_entry is None:
+                        inflight_ev = threading.Event()
+                        box: dict[str, Any] = {"code": None}
+                        self._player_js_inflight[cache_key] = (inflight_ev, box)
+                        is_leader = True
+                    else:
+                        inflight_ev, box = inflight_entry
+                        is_leader = False
+
+                if not is_leader:
+                    _emit_yt_thread_progress("resolving", 12.0, "Waiting for YouTube player JS…")
+                    inflight_ev.wait(timeout=45.0)
+                    code_val = box.get("code")
+                    if isinstance(code_val, str) and code_val:
+                        return code_val
+                    with self._player_cache_lock:
+                        cached_code = self._player_js_cache.get(cache_key)
+                        if cached_code is not None:
+                            self._player_js_cache.move_to_end(cache_key)
+                            return cached_code
+                    if not fatal:
+                        return None
+                    return orig_load_player(video_id, player_url, fatal=True)
+
+                code: Any = None
+                try:
+                    _emit_yt_thread_progress("resolving", 12.0, "Fetching YouTube player JS…")
+                    code = orig_load_player(video_id, player_url, fatal=fatal)
+                    code_cache = getattr(yt_ie, "_code_cache", None)
+                    if isinstance(code_cache, dict):
+                        code_cache.clear()
+                    return code
+                finally:
+                    with self._player_cache_lock:
+                        if isinstance(code, str) and code:
+                            self._player_js_cache[cache_key] = code
+                            self._player_js_cache.move_to_end(cache_key)
+                            while len(self._player_js_cache) > _PLAYER_JS_CACHE_MAX_ENTRIES:
+                                self._player_js_cache.popitem(last=False)
+                            box["code"] = code
+                        cur = self._player_js_inflight.get(cache_key)
+                        if cur is not None and cur[0] is inflight_ev:
+                            self._player_js_inflight.pop(cache_key, None)
+                        inflight_ev.set()
+
+            setattr(_cached_load_player, "_mp3play_player_wrapped", True)
+            yt_ie._load_player = _cached_load_player
+
+        orig_sts = getattr(yt_ie, "_extract_signature_timestamp", None)
+        if callable(orig_sts) and not getattr(orig_sts, "_mp3play_sts_wrapped", False):
+            def _cached_extract_sts(
+                video_id: Any, player_url: Any, ytcfg: Any = None, fatal: bool = False
+            ) -> Any:
+                if (isinstance(ytcfg, dict) and ytcfg.get("STS")) or not player_url:
+                    return orig_sts(video_id, player_url, ytcfg=ytcfg, fatal=fatal)
+                cache_key = _player_key(player_url)
+                if not cache_key:
+                    return orig_sts(video_id, player_url, ytcfg=ytcfg, fatal=fatal)
+                with self._player_cache_lock:
+                    cached_sts = self._sts_cache.get(cache_key)
+                    if cached_sts is not None:
+                        return cached_sts
+                    inflight_entry = self._sts_inflight.get(cache_key)
+                    if inflight_entry is None:
+                        inflight_ev = threading.Event()
+                        box: dict[str, Any] = {"sts": None}
+                        self._sts_inflight[cache_key] = (inflight_ev, box)
+                        is_leader = True
+                    else:
+                        inflight_ev, box = inflight_entry
+                        is_leader = False
+
+                if not is_leader:
+                    inflight_ev.wait(timeout=45.0)
+                    sts_val = box.get("sts")
+                    if sts_val is not None:
+                        return sts_val
+                    with self._player_cache_lock:
+                        cached_sts = self._sts_cache.get(cache_key)
+                        if cached_sts is not None:
+                            return cached_sts
+                    if not fatal:
+                        return None
+                    return orig_sts(video_id, player_url, ytcfg=ytcfg, fatal=True)
+
+                sts: Any = None
+                try:
+                    sts = orig_sts(video_id, player_url, ytcfg=ytcfg, fatal=fatal)
+                    return sts
+                finally:
+                    with self._player_cache_lock:
+                        if isinstance(sts, int) and not isinstance(sts, bool) and sts > 0:
+                            self._sts_cache[cache_key] = sts
+                            box["sts"] = sts
+                        cur = self._sts_inflight.get(cache_key)
+                        if cur is not None and cur[0] is inflight_ev:
+                            self._sts_inflight.pop(cache_key, None)
+                        inflight_ev.set()
+
+            setattr(_cached_extract_sts, "_mp3play_sts_wrapped", True)
+            yt_ie._extract_signature_timestamp = _cached_extract_sts
+
+        orig_load_data = getattr(yt_ie, "_load_player_data_from_cache", None)
+        orig_store_data = getattr(yt_ie, "_store_player_data_to_cache", None)
+        if (
+            callable(orig_load_data)
+            and callable(orig_store_data)
+            and not getattr(orig_load_data, "_mp3play_pdata_wrapped", False)
+        ):
+            def _cached_load_player_data(
+                name: Any, player_url: Any, *cache_keys: Any, use_disk_cache: bool = False
+            ) -> Any:
+                if name in ("sts", "sigfuncs") and player_url:
+                    pkey = (name, _player_key(player_url), *(str(k) for k in cache_keys))
+                    with self._player_cache_lock:
+                        val = self._player_data_cache.get(pkey)
+                        if val is not None:
+                            return list(val) if isinstance(val, list) else val
+                    res = orig_load_data(
+                        name, player_url, *cache_keys, use_disk_cache=use_disk_cache
+                    )
+                    if res:
+                        with self._player_cache_lock:
+                            self._player_data_cache[pkey] = (
+                                list(res) if isinstance(res, list) else res
+                            )
+                    return res
+                return orig_load_data(
+                    name, player_url, *cache_keys, use_disk_cache=use_disk_cache
+                )
+
+            def _cached_store_player_data(
+                data: Any, name: Any, player_url: Any, *cache_keys: Any, use_disk_cache: bool = False
+            ) -> Any:
+                if name in ("sts", "sigfuncs") and player_url:
+                    pkey = (name, _player_key(player_url), *(str(k) for k in cache_keys))
+                    with self._player_cache_lock:
+                        if pkey in self._player_data_cache:
+                            return None
+                        self._player_data_cache[pkey] = (
+                            list(data) if isinstance(data, list) else data
+                        )
+                return orig_store_data(
+                    data, name, player_url, *cache_keys, use_disk_cache=use_disk_cache
+                )
+
+            setattr(_cached_load_player_data, "_mp3play_pdata_wrapped", True)
+            setattr(_cached_store_player_data, "_mp3play_pdata_wrapped", True)
+            yt_ie._load_player_data_from_cache = _cached_load_player_data
+            yt_ie._store_player_data_to_cache = _cached_store_player_data
 
     def _get_ydl_state(self) -> _YdlWorkerState:
         with self._ydl_lock:
@@ -2341,7 +2692,12 @@ class TrackDownloader:
         ydl_cls = yt_dlp_mod.YoutubeDL
         is_real_ytdlp = _is_real_ytdlp_cls(ydl_cls)
         if is_real_ytdlp:
-            opts["extractor_args"] = copy.deepcopy(self._fast_extractor_args())
+            ext_args = copy.deepcopy(self._fast_extractor_args())
+            if not js_runtimes:
+                yt_ext = ext_args.get("youtube")
+                if isinstance(yt_ext, dict):
+                    yt_ext["skip"] = ["translated_subs"]
+            opts["extractor_args"] = ext_args
             ydl = ydl_cls(opts, auto_init=False)
             slim_ies = _get_slim_ie_classes()
             if slim_ies:
@@ -3372,16 +3728,29 @@ class TrackDownloader:
             and callable(getattr(state.ydl, "process_ie_result", None))
         )
 
-        def _extract_and_download() -> tuple[Any, bool]:
+        def _extract_and_download(*, retrying: bool = False) -> tuple[Any, bool]:
             if can_two_phase:
-                if tracker is not None:
-                    tracker.emit(
-                        "resolving",
-                        10.0,
-                        detail="Fetching stream info…",
-                        force=True,
-                    )
-                info0 = state.ydl.extract_info(candidate.url, download=False)
+                acquired = self._extract_sem.acquire(blocking=False)
+                if not acquired:
+                    if tracker is not None and not retrying:
+                        tracker.emit(
+                            "resolving",
+                            9.0,
+                            detail="Waiting for stream slot…",
+                            force=True,
+                        )
+                    _acquire_sem_cancellable(self._extract_sem, cancel_cb)
+                try:
+                    if tracker is not None:
+                        tracker.emit(
+                            "resolving",
+                            12.0 if retrying else 10.0,
+                            detail="Retrying full extract…" if retrying else "Fetching stream info…",
+                            force=True,
+                        )
+                    info0 = state.ydl.extract_info(candidate.url, download=False)
+                finally:
+                    self._extract_sem.release()
                 if cancel_cb is not None and cancel_cb():
                     raise DownloadCancelledError("download cancelled")
                 verified = (
@@ -3407,8 +3776,8 @@ class TrackDownloader:
             if tracker is not None:
                 tracker.emit(
                     "resolving",
-                    10.0,
-                    detail="Fetching stream info…",
+                    12.0 if retrying else 10.0,
+                    detail="Retrying full extract…" if retrying else "Fetching stream info…",
                     force=True,
                 )
             info_single = state.ydl.extract_info(candidate.url, download=True)
@@ -3490,7 +3859,7 @@ class TrackDownloader:
                             noplaylist=True,
                             paths={"home": tempdir, "temp": tempdir},
                         )
-                        info, verified_dur = _extract_and_download()
+                        info, verified_dur = _extract_and_download(retrying=True)
                     except DownloadCancelledError:
                         raise
                     except DownloadError:

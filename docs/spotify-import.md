@@ -6,7 +6,7 @@
 
 - `ffmpeg` (and `ffprobe`) on `PATH`
 - `yt-dlp` installed (`pip install yt-dlp` or `pip install 'mp3play[download]'`)
-- A JavaScript runtime on `PATH` (`node`, `deno`, `bun`, or `qjs`) for YouTube signature/challenge solving (`mp3play` auto-detects installed runtimes and enables `ejs:github` when `yt-dlp-ejs` is not installed locally)
+- A JavaScript runtime (`node`, `deno`, `bun`, or `qjs`) for YouTube signature/challenge solving (`mp3play` auto-detects runtimes on `PATH` and in common user-local/shell-rc locations such as `.bashrc`/`.profile`/`.zshrc`, `nvm`, `fnm`, `volta`, `mise`, `asdf`, `pi-node`, `.deno`, and `.bun`, even when launched from Chrome/GUI without `.bashrc`, and enables `ejs:github` when `yt-dlp-ejs` is not installed locally)
 - On Linux, if using Chrome/Chromium browser cookies (`--cookies-from-browser chrome`), install `secretstorage` (`sudo apt install python3-secretstorage` or `pip install secretstorage`) so `yt-dlp` can decrypt the OS keyring (Firefox and `cookies.txt` do not require `secretstorage`)
 
 Optional Spotify Web API credentials give reliable pagination and full album/playlist access:
@@ -23,6 +23,7 @@ Without credentials mp3play uses Spotify's public embed metadata as a best-effor
 - Standard web URLs: `https://open.spotify.com/track/<id>`, `https://open.spotify.com/album/<id>`, `https://open.spotify.com/playlist/<id>` (with optional `/intl-.../`, `/embed/`, or `?si=...` query params)
 - Legacy user playlist URLs: `https://open.spotify.com/user/<user>/playlist/<id>`
 - Spotify URIs: `spotify:track:<id>`, `spotify:album:<id>`, `spotify:playlist:<id>`, `spotify:user:<user>:playlist:<id>`
+- Local `.mp3play.json` tracklists exported by the bundled Chrome extension (`chrome-extension/`)
 - Full share messages containing a Spotify link (accepted by CLI, `spotify <text>`, and the MENU paste modal)
 
 ## CLI usage
@@ -30,6 +31,9 @@ Without credentials mp3play uses Spotify's public embed metadata as a best-effor
 ```bash
 # Download missing tracks into ~/Music in parallel (1 lightweight worker per missing song) and play in exact playlist order
 mp3play "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+
+# Import a .mp3play.json tracklist directly in the dashboard TUI (used by the Chrome extension)
+mp3play --tui-import ~/Downloads/playlist.mp3play.json
 
 # Choose or persist download format & quality (default: opus)
 mp3play --format m4a "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
@@ -121,7 +125,7 @@ Downloaded files are written flat into `~/Music/` as `<Artist> - <Title>.<ext>` 
 
 Missing tracks are deduplicated by canonical song key before downloading and processed in parallel with **one lightweight worker per missing song** plus an async CPU-bounded post-process pool while preserving exact Spotify playlist order:
 
-1. **Per-song search & download workers** query YouTube's InnerTube `/youtubei/v1/search` endpoint directly over a shared keep-alive session (prioritizing the highest view count among strong matching candidates, with automatic `yt-dlp` fallback), then perform fast stream extraction (`player_skip=webpage,initial_data`, `skip=hls,dash,translated_subs`, slim 6-extractor `YoutubeDL` instances sharing a single pooled `RequestDirector`, single `SSLContext`, single `cookiejar`, single-flight client config cache, and a single persistent Node.js JS-challenge worker with an in-memory compiled solver cache, plus automatic fallback to full `yt-dlp` extraction and auto-scaled fragment concurrency).
+1. **Per-song search & download workers** query YouTube's InnerTube `/youtubei/v1/search` endpoint directly over a shared keep-alive session (prioritizing the highest view count among strong matching candidates, with automatic `yt-dlp` fallback), then perform fast stream extraction (`player_skip=webpage,initial_data`, `skip=hls,dash,translated_subs` when a JS runtime is available or `skip=translated_subs` on JS-less systems) using slim 6-extractor `YoutubeDL` instances sharing a single pooled `RequestDirector`, single `SSLContext`, single `cookiejar`, single-flight shared `ytcfg` + player JS (`_load_player`) + `sts` (`_extract_signature_timestamp`) + `sigfuncs` caches, a paced 24-slot metadata extraction gate (`extract_info`) that releases immediately before parallel audio transfers, and a single persistent Node.js JS-challenge worker with an in-memory compiled solver cache and automatic user-local/shell-rc runtime discovery (plus automatic fallback to full `yt-dlp` extraction and auto-scaled fragment concurrency).
 2. **Post-process pool** runs bounded/niced `ffmpeg` remuxing/transcoding, cover-art embedding, atomic file placement, and batched SQLite library registration asynchronously so track workers release their resources the instant bytes finish transferring.
 3. **Granular live progress** tracks each song across `searching → resolving (extractor, stream info, YouTube JS solver, connect) → downloading (live speed & bytes) → converting/tagging → done` with sub-cell 8x progress bars and live pipeline stage counts.
 
