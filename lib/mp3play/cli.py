@@ -281,6 +281,24 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--download-format",
+        "--format",
+        dest="download_format",
+        type=str,
+        default=None,
+        metavar="FMT",
+        help="audio format for Spotify downloads (opus, m4a, mp3, flac; default: opus or config download_format)",
+    )
+    ap.add_argument(
+        "--download-quality",
+        "--quality",
+        dest="download_quality",
+        type=str,
+        default=None,
+        metavar="QUAL",
+        help="audio quality/bitrate for transcoded Spotify downloads (128, 192, 256, 320, best/0; default: 320 or config download_quality)",
+    )
+    ap.add_argument(
         "--cookies-from-browser",
         dest="cookies_from_browser",
         type=str,
@@ -319,8 +337,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--save-auth",
+        "--save-config",
+        dest="save_auth",
         action="store_true",
-        help="persist provided --cookies-from-browser, --cookies, --spotify-client-id/secret, or -j workers to config",
+        help="persist provided --download-format, --download-quality, -j workers, or YouTube/Spotify auth flags to config",
     )
     ap.add_argument(
         "--auth-clear",
@@ -436,9 +456,20 @@ def _print_auth_status(config: Any, xdg_paths: XdgPaths, out: TextIO) -> None:
 
     workers = _resolve_download_workers(None, config)
     worker_note = " (high; may trigger YouTube bot check)" if workers > 8 else ""
+    fmt = str(getattr(config, "download_format", "opus") or "opus").strip().lower() or "opus"
+    qual = str(getattr(config, "download_quality", "320") or "320").strip()
+    if fmt == "flac":
+        fmt_label = "flac (lossless)"
+    elif qual == "0":
+        fmt_label = f"{fmt} (best)"
+    elif qual in {"128", "192", "256", "320"}:
+        fmt_label = f"{fmt} ({qual}k)"
+    else:
+        fmt_label = fmt
     print("Authentication Status:", file=out)
     print(f"  youtube    : {yt_label}", file=out)
     print(f"  spotify    : {sp_label}", file=out)
+    print(f"  format     : {fmt_label}", file=out)
     print(f"  workers    : {workers}{worker_note}", file=out)
     print(f"  config     : {xdg_paths.config_file}", file=out)
 
@@ -1116,6 +1147,40 @@ def main(
             return 2
         args.download_workers = min(MAX_DOWNLOAD_WORKERS, args.download_workers)
 
+    if args.download_format is not None:
+        from .models import DOWNLOAD_FORMATS
+
+        fmt_clean = args.download_format.strip().lstrip(".").lower()
+        if fmt_clean not in DOWNLOAD_FORMATS:
+            print(
+                f"mp3play: invalid --download-format '{args.download_format}' "
+                f"(available: {', '.join(DOWNLOAD_FORMATS)})",
+                file=err,
+            )
+            return 2
+        args.download_format = fmt_clean
+
+    if args.download_quality is not None:
+        from .models import DOWNLOAD_QUALITIES
+
+        raw_q = args.download_quality.strip().lower()
+        if raw_q in ("best", "vbr", "auto"):
+            q_clean = "0"
+        elif raw_q.endswith("kbps"):
+            q_clean = raw_q[:-4].strip()
+        elif raw_q.endswith("k"):
+            q_clean = raw_q[:-1].strip()
+        else:
+            q_clean = raw_q
+        if q_clean not in DOWNLOAD_QUALITIES:
+            print(
+                f"mp3play: invalid --download-quality '{args.download_quality}' "
+                f"(available: 128, 192, 256, 320, best)",
+                file=err,
+            )
+            return 2
+        args.download_quality = q_clean
+
     from .config import ConfigManager, SessionStore, XdgPaths
 
     paths_obj = xdg_paths if xdg_paths is not None else XdgPaths()
@@ -1196,6 +1261,16 @@ def main(
             return 2
         config.spotify_client_id = cid_in
         config.spotify_client_secret = csec_in
+        if args.save_auth:
+            auth_mutated = True
+
+    if args.download_format is not None:
+        config.download_format = args.download_format
+        if args.save_auth:
+            auth_mutated = True
+
+    if args.download_quality is not None:
+        config.download_quality = args.download_quality
         if args.save_auth:
             auth_mutated = True
 

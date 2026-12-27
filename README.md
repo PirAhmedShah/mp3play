@@ -89,10 +89,11 @@ mp3play --export mix.m3u8 -r ~/Music           # export playlist
 mp3play --themes                               # list built-in themes
 mp3play --presets                              # list EQ presets
 
-# Spotify track/album/playlist import (reuses ~/Music matches, downloads missing in parallel)
+# Spotify track/album/playlist import (reuses ~/Music matches, downloads missing in parallel as Opus by default)
 mp3play "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
 mp3play "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
 mp3play -j 4 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+mp3play --format m4a --quality 256 --save-config
 mp3play --music-dir ~/Music --no-download "https://open.spotify.com/playlist/..."
 
 # Authentication status & persistent YouTube / Spotify credentials
@@ -129,10 +130,12 @@ mp3play --auth-clear youtube
 | `--music-dir <dir>` | Local library directory for Spotify imports (default `~/Music`) |
 | `--no-download` | Resolve Spotify links against existing `--music-dir` files only |
 | `-j`, `--jobs`, `--download-workers <n>` | Parallel track downloads for Spotify imports (`1-32`, default `4`; `2-6` recommended) |
+| `--download-format`, `--format <fmt>` | Audio format for Spotify downloads: `opus` (default), `m4a`, `mp3`, or `flac` |
+| `--download-quality`, `--quality <q>` | Audio quality/bitrate for transcoded downloads (`128`, `192`, `256`, `320`, or `best`/`0`) |
 | `--cookies-from-browser <browser[:profile]>` | Browser cookies passed to `yt-dlp` for YouTube auth (e.g. `firefox`, `chrome:Profile 2`, or Chrome profile display name) |
 | `--cookies <file>` | Netscape `cookies.txt` file passed to `yt-dlp` for YouTube auth |
 | `--spotify-client-id <id>`, `--spotify-client-secret <secret>` | Spotify Web API credentials (combine with `--save-auth` to persist) |
-| `--auth-status`, `--save-auth`, `--auth-clear <target>` | Inspect, persist (`0o600`), or clear saved YouTube/Spotify auth (`all`, `youtube`, `browser`, `cookies`, `spotify`) |
+| `--auth-status`, `--save-auth` / `--save-config`, `--auth-clear <target>` | Inspect, persist (`0o600`), or clear saved download/auth settings (`all`, `youtube`, `browser`, `cookies`, `spotify`) |
 
 ## Controls
 
@@ -144,7 +147,7 @@ Type a command and press `Enter`. Press `Tab` to autocomplete, `Up`/`Down` for h
 - Playback: `next [n]`, `prev [n]`, `t <n|+n|-n>`, `pause`, `play`, `vol <num|mute|max>`, `mute`, `speed <rate>`, `balance <val>`, `rg [on|off]`
 - Looping & Queue: `ab [a|b|clear]`, `queue <n>`, `qlist`, `qclear`, `shuffle [on|off]`, `repeat [off|all|one]`
 - Library: `/<text>` (search), `list`, `status`, `meta`, `sort <key> [desc]`, `filter <query>`, `add [-r] <path|spotify-url>`, `rm [n]`, `dedupe`, `fav`, `bm [name|load|del|list]`, `export <file>`
-- Spotify (`sp`, `spot`): `spotify` (open paste modal), `spotify <url>` (or paste a bare Spotify URL/URI), `spotify add <url>`, `spotify replace <url>`, `spotify dir [path]`, `spotify download [on|off|toggle]`, `spotify workers [1-32]`, `spotify failed`, `spotify retry [all|retryable]`, `spotify status`, `spotify cancel`
+- Spotify (`sp`, `spot`): `spotify` (open paste modal), `spotify <url>` (or paste a bare Spotify URL/URI), `spotify add <url>`, `spotify replace <url>`, `spotify dir [path]`, `spotify download [on|off|toggle]`, `spotify format [opus|m4a|mp3|flac] [quality]`, `spotify quality [128|192|256|320|best]`, `spotify workers [1-32]`, `spotify failed`, `spotify retry [all|retryable]`, `spotify status`, `spotify cancel` (also top-level `format`/`fmt`, `quality`/`qual`, `workers`/`jobs`)
 - Authentication: `auth` / `auth status`, `auth browser <name[:profile]>`, `auth cookies <file>`, `auth spotify <id> <secret>`, `auth clear [target]` (also available as `spotify auth ...`)
 - Interface & Timer: `theme <name|next|list>`, `view <compact|dashboard|toggle>`, `viz <style|next>`, `art [on|off]`, `eq [preset|set <band> <dB>|on|off|reset]`, `timer <30m|3t|off>`, `help`, `q`
 
@@ -174,7 +177,7 @@ Point `mp3play` at a Spotify **track**, **album**, or **playlist** URL (includin
 1. Spotify metadata is resolved in order using the official Web API when credentials are configured, or the public embed endpoint as a zero-config fallback.
 2. `~/Music/` is scanned **non-recursively** (direct files only) and indexed by a loose canonical song key.
 3. Each requested track is matched against that index by hash; matching local files are reused, including repeated playlist entries.
-4. Only unavailable tracks are downloaded in parallel via `yt-dlp` (default 4 workers, configurable `1-32` via `-j`/`--jobs`, `MP3PLAY_DOWNLOAD_WORKERS`, `download_workers`, or `spotify workers`; YouTube search first with installed JS runtime auto-detection, strict SoundCloud fallback that rejects 30s preview clips and duration/artist mismatches), converted/tagged with `ffmpeg`, and written flat into `~/Music/` as `<Artist> - <Title>.<ext>` with atomic temp-file moves.
+4. Only unavailable tracks are downloaded in parallel via `yt-dlp` (default `opus` format with native stream-copy when possible to avoid lossy re-encoding; default 4 workers, configurable `1-32` via `-j`/`--jobs`, `MP3PLAY_DOWNLOAD_WORKERS`, `download_workers`, or `spotify workers`; YouTube search first with installed JS runtime auto-detection, strict SoundCloud fallback that rejects 30s preview clips and duration/artist mismatches), tagged with Spotify metadata and embedded album cover art (`opus`, `m4a`, `mp3`, `flac`) via `ffmpeg`, and written flat into `~/Music/` as `<Artist> - <Title>.<ext>` with atomic temp-file moves.
 5. Failed downloads are automatically classified with actionable reasons/hints, retried on transient failures, and can be inspected (`[i]` / `spotify failed`) or retried (`[f]` / `Ctrl-R` / `spotify retry`) without losing already-downloaded tracks.
 6. The playlist is played in the exact order supplied by Spotify.
 
@@ -205,7 +208,9 @@ To avoid fetching the same recording twice across spelling/metadata differences,
 - `spotify replace <url>` — import in the background, replace the playlist in Spotify order, and start track 1.
 - `spotify dir [path]` — show or change the local library directory at runtime.
 - `spotify download [on|off|toggle]` — toggle downloading missing tracks vs local-only matching.
-- `spotify workers [1-32]` — show or update parallel download worker concurrency (persisted to config; `2-6` recommended).
+- `spotify format [opus|m4a|mp3|flac] [quality]` (or `format` / `fmt`) — show or switch download audio format (default `opus`, persisted to config; optionally set quality at the same time).
+- `spotify quality [128|192|256|320|best|0]` (or `quality` / `qual`) — show or update bitrate/quality for transcoded downloads (persisted to config).
+- `spotify workers [1-32]` (or `workers` / `jobs`) — show or update parallel download worker concurrency (persisted to config; `2-6` recommended).
 - `spotify failed` — inspect failed download reasons, actionable hints, and retry commands.
 - `spotify retry [all|retryable]` — retry failed tracks from the last import and merge recovered songs in playlist order.
 - `spotify status` / `spotify cancel` — inspect importer status or cancel an active import.
@@ -233,7 +238,7 @@ Or configure them via environment variables (`MP3PLAY_COOKIES_FROM_BROWSER`, `MP
 ```json
 {
   "music_dir": "~/Music",
-  "download_format": "mp3",
+  "download_format": "opus",
   "download_quality": "320",
   "download_workers": 4,
   "spotify_client_id": "",

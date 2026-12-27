@@ -35,6 +35,11 @@ mp3play "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
 mp3play -j 4 "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
 mp3play --download-workers 6 "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
 
+# Choose or persist download format & quality (default: opus)
+mp3play --format m4a "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+mp3play --download-format opus --save-config
+mp3play --format mp3 --quality 320 --save-config
+
 # Authenticate YouTube / Spotify and persist to config.json (0o600)
 mp3play --auth-status
 mp3play --cookies-from-browser firefox -j 4 --save-auth
@@ -53,7 +58,7 @@ mp3play --no-download --list "https://open.spotify.com/playlist/..."
 mp3play --music-dir /mnt/music "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
 ```
 
-Spotify links can be mixed with ordinary files, directories, and `.m3u8`/`.pls` playlists; expansion preserves the order of CLI arguments. Multiple Spotify links in one command share a single library scan and parallel download worker pool. CLI `--music-dir`, `--no-download`, and `-j`/`--jobs`/`--download-workers` settings carry over into in-player Spotify imports during the session.
+Spotify links can be mixed with ordinary files, directories, and `.m3u8`/`.pls` playlists; expansion preserves the order of CLI arguments. Multiple Spotify links in one command share a single library scan and parallel download worker pool. CLI `--music-dir`, `--no-download`, `--format`/`--download-format`, `--quality`/`--download-quality`, and `-j`/`--jobs`/`--download-workers` settings carry over into in-player Spotify imports during the session (combine with `--save-config` or `--save-auth` to persist to `config.json`).
 
 ## MENU-mode paste import (like Live Search)
 
@@ -84,7 +89,9 @@ Aliases: `sp`, `spot` (all support `Tab` completion).
 | `add <spotify-url>` | Append a Spotify link (can be mixed with local paths) |
 | `spotify dir [path]` | Show or change the active local library directory for this session |
 | `spotify download [on\|off\|toggle]` | Toggle downloading missing tracks vs local-only matching (`--no-download`) |
-| `spotify workers [1-32]` | Show or update parallel download worker count (clamped `1-32`, persisted to config; `2-6` recommended) |
+| `spotify format [opus\|m4a\|mp3\|flac] [quality]` | Show or persist download audio format (default `opus`; also top-level `format` / `fmt`) |
+| `spotify quality [128\|192\|256\|320\|best\|0]` | Show or persist audio bitrate/quality for transcoded downloads (also top-level `quality` / `qual`) |
+| `spotify workers [1-32]` | Show or update parallel download worker count (clamped `1-32`, persisted to config; `2-6` recommended; also `workers` / `jobs`) |
 | `spotify status` | Show current import state, `music_dir`, download mode/format, worker count, metadata backend, and YouTube auth |
 | `spotify cancel` | Cancel an in-progress or pending Spotify import |
 | `spotify failed` | Inspect failed download reasons, hints, and retry options |
@@ -136,7 +143,7 @@ Concurrency precedence (highest to lowest):
 ```json
 {
   "music_dir": "~/Music",
-  "download_format": "mp3",
+  "download_format": "opus",
   "download_quality": "320",
   "download_workers": 4,
   "spotify_client_id": "",
@@ -146,7 +153,7 @@ Concurrency precedence (highest to lowest):
 }
 ```
 
-`download_format` supports `mp3`, `m4a`, `opus`, `flac`. Quality accepts `128`, `192`, `256`, `320`, or `0` (best VBR for yt-dlp; `flac` always uses lossless quality `0`). `download_workers` accepts integers `1-32` (`2-6` recommended to avoid YouTube rate-limiting or bot checks).
+`download_format` defaults to `opus` and supports `opus`, `m4a`, `mp3`, `flac` (YouTube Opus/M4A streams are remuxed with `-c:a copy` without lossy re-encoding; Spotify album cover art is embedded across all four formats). Quality accepts `128`, `192`, `256`, `320`, or `best` / `0` (best VBR for yt-dlp; `flac` always uses lossless quality `0`). `download_workers` accepts integers `1-32` (`2-6` recommended to avoid YouTube rate-limiting or bot checks).
 
 ## Troubleshooting
 

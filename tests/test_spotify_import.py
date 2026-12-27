@@ -471,6 +471,7 @@ class TestDownloader(unittest.TestCase):
                 dl.download(self._track())
             self.assertIn("failed to download", str(ctx.exception))
             self.assertTrue(all("--dump-single-json" in c for c in calls))
+            self.assertFalse(list(music.glob("*.opus")))
             self.assertFalse(list(music.glob("*.mp3")))
 
     def test_download_rejects_preview_format_and_duration_info(self) -> None:
@@ -551,10 +552,12 @@ class TestDownloader(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
                 # yt-dlp download command
                 out_tpl = cmd[cmd.index("-o") + 1]
-                src = Path(out_tpl.replace("%(ext)s", "mp3"))
+                fmt_ext = cmd[cmd.index("--audio-format") + 1]
+                src = Path(out_tpl.replace("%(ext)s", fmt_ext))
                 src.write_bytes(b"raw-audio")
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+            # Default format is opus with METADATA_BLOCK_PICTURE ffmetadata cover embedding.
             dl = TrackDownloader(
                 music,
                 yt_dlp_cmd=["yt-dlp"],
@@ -565,16 +568,32 @@ class TestDownloader(unittest.TestCase):
             track = self._track()
             path = dl.download(track)
             self.assertTrue(Path(path).is_file())
-            self.assertEqual(Path(path).name, "Artist A - Song A.mp3")
+            self.assertEqual(Path(path).name, "Artist A - Song A.opus")
             self.assertEqual(Path(path).read_bytes(), b"tagged-audio")
             self.assertEqual(list(music.glob(".mp3play-*")), [])
-            # Third call is ffmpeg tagging with canonical metadata + song key.
+            # Third call is ffmpeg tagging with canonical metadata + song key + ffmetadata cover.
             ff_cmd = calls[-1]
             self.assertEqual(ff_cmd[0], "/fake/ffmpeg")
             self.assertIn(f"title={track.title}", ff_cmd)
             self.assertIn(f"artist={track.artist}", ff_cmd)
             self.assertIn(f"comment={song_key(track.title, track.artist)}", ff_cmd)
-            self.assertIn("-id3v2_version", ff_cmd)
+            self.assertIn("-map_metadata", ff_cmd)
+            self.assertTrue(any(str(a).endswith("cover.ffmetadata") for a in ff_cmd))
+
+            # Explicit mp3 format embeds cover via ID3v2 attached video stream.
+            calls.clear()
+            dl_mp3 = TrackDownloader(
+                music,
+                audio_format="mp3",
+                yt_dlp_cmd=["yt-dlp"],
+                ffmpeg_bin="/fake/ffmpeg",
+                runner=runner,
+                opener=lambda _url: b"\x89PNG\r\n\x1a\ncover",
+            )
+            path_mp3 = dl_mp3.download(track)
+            self.assertEqual(Path(path_mp3).name, "Artist A - Song A.mp3")
+            ff_mp3 = calls[-1]
+            self.assertIn("-id3v2_version", ff_mp3)
 
     def test_download_falls_back_and_reports_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:

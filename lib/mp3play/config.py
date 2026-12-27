@@ -15,6 +15,8 @@ from .models import (
     BUILTIN_EQ_PRESETS,
     DEFAULT_DOWNLOAD_WORKERS,
     DEFAULT_SUPPORTED_EXTS,
+    DOWNLOAD_FORMATS,
+    DOWNLOAD_QUALITIES,
     EQ_BAND_COUNT,
     EQ_MAX_DB,
     EQ_MIN_DB,
@@ -109,8 +111,8 @@ def _get_random() -> Any:
 _VALID_VIEW_MODES: frozenset[str] = frozenset(m.value for m in ViewMode)
 _VALID_VISUALIZERS: frozenset[str] = frozenset(v.value for v in VisualizerStyle)
 _VALID_REPEATS: frozenset[str] = frozenset(("off", "all", "one"))
-_DOWNLOAD_FORMATS: frozenset[str] = frozenset(("mp3", "m4a", "opus", "flac"))
-_DOWNLOAD_QUALITIES: frozenset[str] = frozenset(("128", "192", "256", "320", "0"))
+_DOWNLOAD_FORMATS: frozenset[str] = frozenset(DOWNLOAD_FORMATS)
+_DOWNLOAD_QUALITIES: frozenset[str] = frozenset(DOWNLOAD_QUALITIES)
 _SQLITE_CHUNK_SIZE = 500
 _PLACEHOLDERS_STR = ",".join("?" * _SQLITE_CHUNK_SIZE)
 _O_RDONLY_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
@@ -431,17 +433,23 @@ def _coerce_download_format(val: Any, default: str) -> str:
 def _coerce_download_quality(val: Any, default: str) -> str:
     t = type(val)
     if t is str:
-        clean = val.strip().upper().rstrip("K")
-        if clean in _DOWNLOAD_QUALITIES:
-            return clean
+        raw = val.strip().upper()
     elif t is int:
-        clean = str(val)
-        if clean in _DOWNLOAD_QUALITIES:
-            return clean
+        raw = str(val)
     elif isinstance(val, (str, int)) and not isinstance(val, bool):
-        clean = str(val).strip().upper().rstrip("K")
-        if clean in _DOWNLOAD_QUALITIES:
-            return clean
+        raw = str(val).strip().upper()
+    else:
+        return default
+    if raw in ("BEST", "VBR", "AUTO"):
+        return "0"
+    if raw.endswith("KBPS"):
+        clean = raw[:-4].strip()
+    elif raw.endswith("K"):
+        clean = raw[:-1].strip()
+    else:
+        clean = raw
+    if clean in _DOWNLOAD_QUALITIES:
+        return clean
     return default
 
 

@@ -700,9 +700,19 @@ class TestDownloaderOptimizations(unittest.TestCase):
                     self.assertEqual(tags.get("artist"), tr.artist)
                     self.assertEqual(tags.get("album"), tr.album)
                     self.assertEqual(tags.get("comment"), song_key(tr.title, tr.artist))
-                    if fmt == "mp3":
+                    if fmt in ("mp3", "opus", "flac"):
                         meta = ext.extract(final, allow_gstreamer=False)
-                        self.assertTrue(meta.has_cover)
+                        self.assertTrue(meta.has_cover, msg=f"missing cover in {fmt}")
+                        cov_bytes, cov_mime = ext.extract_cover_fast(final)
+                        self.assertTrue(cov_bytes, msg=f"empty cover bytes in {fmt}")
+                        self.assertEqual(cov_mime, "image/jpeg")
+                    elif fmt == "m4a":
+                        meta_m4a, (cov_bytes, _cov_mime) = ext.discover_sync(
+                            final, extract_cover=True
+                        )
+                        self.assertIsNotNone(meta_m4a)
+                        self.assertTrue(meta_m4a.has_cover)
+                        self.assertTrue(cov_bytes)
 
             # Verify per-thread YoutubeDL reuse across 4 downloads on 2 workers + close().
             reuse_dir = root / "reuse"

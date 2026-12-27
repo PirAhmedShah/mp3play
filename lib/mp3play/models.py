@@ -16,6 +16,10 @@ __all__ = [
     "EQ_MIN_DB",
     "EQ_MAX_DB",
     "DEFAULT_SUPPORTED_EXTS",
+    "DOWNLOAD_FORMATS",
+    "DOWNLOAD_QUALITIES",
+    "DEFAULT_DOWNLOAD_FORMAT",
+    "DEFAULT_DOWNLOAD_QUALITY",
     "DEFAULT_DOWNLOAD_WORKERS",
     "MAX_DOWNLOAD_WORKERS",
     "RepeatMode",
@@ -81,6 +85,10 @@ DEFAULT_SUPPORTED_EXTS: tuple[str, ...] = (
     ".webm",
     ".aiff",
 )
+DOWNLOAD_FORMATS: tuple[str, ...] = ("opus", "m4a", "mp3", "flac")
+DOWNLOAD_QUALITIES: tuple[str, ...] = ("0", "128", "192", "256", "320")
+DEFAULT_DOWNLOAD_FORMAT: str = "opus"
+DEFAULT_DOWNLOAD_QUALITY: str = "320"
 DEFAULT_DOWNLOAD_WORKERS: int = 4
 MAX_DOWNLOAD_WORKERS: int = 32
 
@@ -659,8 +667,8 @@ class AppConfig:
     big_seek_secs: float = 30.0
     supported_exts: tuple[str, ...] = DEFAULT_SUPPORTED_EXTS
     music_dir: str = "~/Music"
-    download_format: str = "mp3"
-    download_quality: str = "320"
+    download_format: str = DEFAULT_DOWNLOAD_FORMAT
+    download_quality: str = DEFAULT_DOWNLOAD_QUALITY
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS
     spotify_client_id: str = ""
     spotify_client_secret: str = ""

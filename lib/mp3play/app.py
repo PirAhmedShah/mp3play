@@ -42,7 +42,11 @@ from .input_handler import InputHandler, KeyDecoder, TerminalManager, read_keys_
 from .metadata import MetadataManager
 from .models import (
     BUILTIN_EQ_PRESETS,
+    DEFAULT_DOWNLOAD_FORMAT,
+    DEFAULT_DOWNLOAD_QUALITY,
     DEFAULT_DOWNLOAD_WORKERS,
+    DOWNLOAD_FORMATS,
+    DOWNLOAD_QUALITIES,
     EQ_BAND_COUNT,
     EQ_BAND_LABELS,
     MAX_DOWNLOAD_WORKERS,
@@ -154,6 +158,49 @@ def _format_balance_label(val: float) -> str:
         return "center"
     pct = int(round(abs(val) * 100))
     return f"L {pct}%" if val < 0 else f"R {pct}%"
+
+
+def _normalize_download_format(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"unknown download format: {value!r} (available: {', '.join(DOWNLOAD_FORMATS)})"
+        )
+    clean = value.strip().lstrip(".").lower()
+    if clean not in DOWNLOAD_FORMATS:
+        raise ValueError(
+            f"unknown download format: {value} (available: {', '.join(DOWNLOAD_FORMATS)})"
+        )
+    return clean
+
+
+def _normalize_download_quality(value: Any) -> str:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"unknown download quality: {value!r} (available: 128, 192, 256, 320, best)"
+        )
+    raw = str(value or "").strip().lower()
+    if raw in ("best", "vbr", "auto"):
+        return "0"
+    if raw.endswith("kbps"):
+        clean = raw[:-4].strip()
+    elif raw.endswith("k"):
+        clean = raw[:-1].strip()
+    else:
+        clean = raw
+    if clean not in DOWNLOAD_QUALITIES:
+        raise ValueError(
+            f"unknown download quality: {value} (available: 128, 192, 256, 320, best)"
+        )
+    return clean
+
+
+def _format_quality_label(quality: str) -> str:
+    q = str(quality or DEFAULT_DOWNLOAD_QUALITY).strip()
+    if q == "0":
+        return "best"
+    if q in {"128", "192", "256", "320"}:
+        return f"{q}k"
+    return q
 
 
 def _clamp_download_workers(value: Any, fallback: int = DEFAULT_DOWNLOAD_WORKERS) -> int:
@@ -1672,6 +1719,42 @@ class MP3PlayApp:
             pass
 
     @property
+    def download_format(self) -> str:
+        with self._spotify_lock:
+            return (
+                (self.config.download_format or DEFAULT_DOWNLOAD_FORMAT)
+                .strip()
+                .lstrip(".")
+                .lower()
+                or DEFAULT_DOWNLOAD_FORMAT
+            )
+
+    @download_format.setter
+    def download_format(self, value: str) -> None:
+        clean = _normalize_download_format(value)
+        with self._spotify_lock:
+            self.config.download_format = clean
+            self._format_spotify_mode_display()
+            self._publish_spotify_state_locked()
+        self._save_config_quiet()
+        self._mark_dirty()
+
+    @property
+    def download_quality(self) -> str:
+        with self._spotify_lock:
+            return str(self.config.download_quality or DEFAULT_DOWNLOAD_QUALITY).strip() or DEFAULT_DOWNLOAD_QUALITY
+
+    @download_quality.setter
+    def download_quality(self, value: str) -> None:
+        clean = _normalize_download_quality(value)
+        with self._spotify_lock:
+            self.config.download_quality = clean
+            self._format_spotify_mode_display()
+            self._publish_spotify_state_locked()
+        self._save_config_quiet()
+        self._mark_dirty()
+
+    @property
     def spotify_import_phase(self) -> str:
         with self._spotify_lock:
             return self._spotify_phase
@@ -1704,8 +1787,11 @@ class MP3PlayApp:
     def _compute_spotify_mode_display(self) -> str:
         if not self._spotify_download_missing:
             return "local-only"
-        fmt = (self.config.download_format or "mp3").strip().lower() or "mp3"
-        qual = str(self.config.download_quality or "320").strip()
+        fmt = (
+            (self.config.download_format or DEFAULT_DOWNLOAD_FORMAT).strip().lower()
+            or DEFAULT_DOWNLOAD_FORMAT
+        )
+        qual = str(self.config.download_quality or DEFAULT_DOWNLOAD_QUALITY).strip()
         if fmt == "flac":
             return "flac"
         if qual in {"128", "192", "256", "320"}:
@@ -2110,6 +2196,82 @@ class MP3PlayApp:
             raise ValueError(f"download workers must be at least 1 (1-{MAX_DOWNLOAD_WORKERS})")
         self.download_workers = raw
         self.say(f"Spotify download workers: {self.download_workers}", "ok")
+
+    def set_spotify_format(
+        self, fmt: str | None = None, quality: str | None = None
+    ) -> None:
+        """Show or persist Spotify download audio format (and optional quality)."""
+        if fmt is None:
+            cur_fmt = self.download_format
+            cur_qual = _format_quality_label(self.download_quality)
+            avail = ", ".join(DOWNLOAD_FORMATS)
+            if cur_fmt == "flac":
+                self.say(
+                    f"Spotify download format: flac (lossless; available: {avail})",
+                    "info",
+                )
+            else:
+                self.say(
+                    f"Spotify download format: {cur_fmt} ({cur_qual}; available: {avail})",
+                    "info",
+                )
+            return
+        clean_fmt = _normalize_download_format(fmt)
+        clean_qual = (
+            _normalize_download_quality(quality) if quality is not None else None
+        )
+        with self._spotify_lock:
+            self.config.download_format = clean_fmt
+            if clean_qual is not None:
+                self.config.download_quality = clean_qual
+            cur_qual = _format_quality_label(self.config.download_quality)
+            self._format_spotify_mode_display()
+            self._publish_spotify_state_locked()
+        self._save_config_quiet()
+        self._mark_dirty()
+        if clean_fmt == "flac":
+            self.say("Spotify download format: flac (lossless) — saved", "ok")
+        else:
+            self.say(
+                f"Spotify download format: {clean_fmt} ({cur_qual}) — saved",
+                "ok",
+            )
+
+    def set_spotify_quality(self, quality: str | None = None) -> None:
+        """Show or persist Spotify download audio quality/bitrate."""
+        if quality is None:
+            cur_fmt = self.download_format
+            cur_qual = _format_quality_label(self.download_quality)
+            self.say(
+                f"Spotify download quality: {cur_qual} (format: {cur_fmt}; available: 128, 192, 256, 320, best)",
+                "info",
+            )
+            return
+        clean_qual = _normalize_download_quality(quality)
+        with self._spotify_lock:
+            self.config.download_quality = clean_qual
+            cur_fmt = (
+                (self.config.download_format or DEFAULT_DOWNLOAD_FORMAT)
+                .strip()
+                .lstrip(".")
+                .lower()
+                or DEFAULT_DOWNLOAD_FORMAT
+            )
+            self._format_spotify_mode_display()
+            self._publish_spotify_state_locked()
+        self._save_config_quiet()
+        self._mark_dirty()
+        q_label = _format_quality_label(clean_qual)
+        if cur_fmt == "flac":
+            self.say(
+                f"Spotify download quality: {q_label} (saved; flac is always lossless)",
+                "ok",
+            )
+        else:
+            self.say(
+                f"Spotify download quality: {q_label} ({cur_fmt}) — saved",
+                "ok",
+            )
 
     def set_spotify_music_dir(self, path: str | None = None) -> None:
         """Show or update the local library directory used for Spotify imports."""

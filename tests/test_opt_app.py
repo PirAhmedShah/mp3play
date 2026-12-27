@@ -716,6 +716,91 @@ class TestCommandsAndInputOptimizations(unittest.TestCase):
             self.assertEqual(cfg_cleared.ytdlp_cookies_from_browser, "")
             self.assertEqual(cfg_cleared.spotify_client_id, "")
 
+            # Download format & quality commands (in-app persistence + snapshot update)
+            app2 = MP3PlayApp(
+                [Track(path=str(track_path))],
+                config=ConfigManager(xdg).load(),
+                xdg_paths=xdg,
+                audio_sink="fakesink",
+                mpris_enabled=False,
+                is_tty=False,
+                stream=stream,
+                discover_async=False,
+                save_session_on_exit=False,
+            )
+            try:
+                reg2 = app2.registry
+                self.assertEqual(app2.download_format, "opus")
+                self.assertEqual(app2.build_snapshot().spotify_format, "opus 320k")
+
+                reg2.execute(app2, "spotify format m4a")
+                self.assertEqual(app2.download_format, "m4a")
+                self.assertEqual(ConfigManager(xdg).load().download_format, "m4a")
+                self.assertEqual(app2.build_snapshot().spotify_format, "m4a 320k")
+
+                reg2.execute(app2, "spotify format mp3 192")
+                self.assertEqual(app2.download_format, "mp3")
+                self.assertEqual(app2.download_quality, "192")
+                cfg_re = ConfigManager(xdg).load()
+                self.assertEqual(cfg_re.download_format, "mp3")
+                self.assertEqual(cfg_re.download_quality, "192")
+                self.assertEqual(app2.build_snapshot().spotify_format, "mp3 192k")
+
+                reg2.execute(app2, "spotify quality best")
+                self.assertEqual(app2.download_quality, "0")
+                self.assertEqual(ConfigManager(xdg).load().download_quality, "0")
+                self.assertEqual(app2.build_snapshot().spotify_format, "mp3 best")
+
+                reg2.execute(app2, "format opus")
+                self.assertEqual(app2.download_format, "opus")
+                self.assertEqual(ConfigManager(xdg).load().download_format, "opus")
+                self.assertEqual(app2.build_snapshot().spotify_format, "opus best")
+
+                with self.assertRaises(ValueError):
+                    reg2.execute(app2, "spotify format wav")
+                with self.assertRaises(ValueError):
+                    reg2.execute(app2, "quality 999")
+            finally:
+                app2.cleanup()
+
+            # CLI --download-format / --download-quality + --save-config / --save-auth
+            cli_fmt_out = io.StringIO()
+            cli_fmt_err = io.StringIO()
+            rc_fmt = cli_main(
+                ["--download-format", "m4a", "--download-quality", "256", "--save-config"],
+                xdg_paths=xdg,
+                stream=cli_fmt_out,
+                stderr=cli_fmt_err,
+            )
+            self.assertEqual(rc_fmt, 0, msg=cli_fmt_err.getvalue())
+            self.assertIn("format     : m4a (256k)", cli_fmt_out.getvalue())
+            cfg_fmt = ConfigManager(xdg).load()
+            self.assertEqual(cfg_fmt.download_format, "m4a")
+            self.assertEqual(cfg_fmt.download_quality, "256")
+
+            cli_fmt_out2 = io.StringIO()
+            rc_fmt2 = cli_main(
+                ["--format", "opus", "--quality", "best", "--save-auth"],
+                xdg_paths=xdg,
+                stream=cli_fmt_out2,
+                stderr=cli_fmt_err,
+            )
+            self.assertEqual(rc_fmt2, 0, msg=cli_fmt_err.getvalue())
+            self.assertIn("format     : opus (best)", cli_fmt_out2.getvalue())
+            cfg_fmt2 = ConfigManager(xdg).load()
+            self.assertEqual(cfg_fmt2.download_format, "opus")
+            self.assertEqual(cfg_fmt2.download_quality, "0")
+
+            # Invalid CLI format / quality return exit code 2
+            self.assertEqual(
+                cli_main(["--download-format", "wav"], xdg_paths=xdg, stream=io.StringIO(), stderr=io.StringIO()),
+                2,
+            )
+            self.assertEqual(
+                cli_main(["--download-quality", "999"], xdg_paths=xdg, stream=io.StringIO(), stderr=io.StringIO()),
+                2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

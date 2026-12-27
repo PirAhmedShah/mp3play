@@ -1374,7 +1374,7 @@ def bench_config(results: list[BenchResult]) -> None:
         "big_seek_secs": 30.0,
         "supported_exts": [".mp3", ".flac", ".ogg", ".opus"],
         "music_dir": "~/Music",
-        "download_format": "mp3",
+        "download_format": "opus",
         "download_quality": "320",
         "download_workers": 4,
     }

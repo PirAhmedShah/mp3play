@@ -142,6 +142,9 @@ class TestConfigOptimization(unittest.TestCase):
     def test_validate_and_to_dict_edge_cases_and_parity(self) -> None:
         self.assertEqual(ConfigManager.validate(None), AppConfig())
         self.assertEqual(ConfigManager.validate({}), AppConfig())
+        self.assertEqual(AppConfig().download_format, "opus")
+        self.assertEqual(ConfigManager.validate({"download_quality": "best"}).download_quality, "0")
+        self.assertEqual(ConfigManager.validate({"download_quality": "192kbps"}).download_quality, "192")
 
         raw = {
             "theme": "  nord  ",

@@ -24,7 +24,11 @@ if TYPE_CHECKING:
     from concurrent.futures import Future, ThreadPoolExecutor
     import subprocess
 
-from .models import DownloadProgress
+from .models import (
+    DEFAULT_DOWNLOAD_FORMAT,
+    DEFAULT_DOWNLOAD_QUALITY,
+    DownloadProgress,
+)
 from .songkey import SONG_KEY_PREFIX, canonical_artist, canonical_title, song_key
 from .spotify import SpotifyTrack
 
@@ -1452,6 +1456,64 @@ def _can_stream_copy(raw_path: str, src_acodec: str, target_format: str) -> bool
     return False
 
 
+_COVER_EMBED_FORMATS: frozenset[str] = frozenset(("mp3", "m4a", "opus", "flac"))
+
+
+def _encode_flac_picture_b64(img_bytes: bytes) -> str:
+    """Encode raw image bytes as a base64 FLAC METADATA_BLOCK_PICTURE payload."""
+    import base64
+    import struct
+
+    if img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime_b = b"image/png"
+    elif len(img_bytes) >= 12 and img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        mime_b = b"image/webp"
+    else:
+        mime_b = b"image/jpeg"
+    desc_b = b"Cover (front)"
+    block = (
+        struct.pack(">II", 3, len(mime_b))
+        + mime_b
+        + struct.pack(">I", len(desc_b))
+        + desc_b
+        + struct.pack(">IIIII", 0, 0, 0, 0, len(img_bytes))
+        + img_bytes
+    )
+    return base64.b64encode(block).decode("ascii")
+
+
+def _escape_ffmetadata_value(value: str) -> str:
+    """Escape special characters per ffmpeg's FFMETADATA1 specification."""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace(";", "\\;")
+        .replace("#", "\\#")
+        .replace("\n", "\\\n")
+    )
+
+
+def _write_opus_cover_ffmetadata(cover_path: str, tempdir: str) -> str | None:
+    """Write an FFMETADATA1 file with ``METADATA_BLOCK_PICTURE`` for Ogg/Opus cover embedding."""
+    try:
+        with open(cover_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if not data:
+        return None
+    pic_b64 = _encode_flac_picture_b64(data)
+    escaped = _escape_ffmetadata_value(pic_b64)
+    meta_path = os.path.join(tempdir, "cover.ffmetadata")
+    try:
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            fh.write(";FFMETADATA1\n")
+            fh.write(f"METADATA_BLOCK_PICTURE={escaped}\n")
+    except OSError:
+        return None
+    return meta_path
+
+
 class TrackDownloader:
     """Search and download Spotify track metadata into a local music directory."""
 
@@ -1459,8 +1521,8 @@ class TrackDownloader:
         self,
         music_dir: str | os.PathLike[str],
         *,
-        audio_format: str = "mp3",
-        audio_quality: str = "320",
+        audio_format: str = DEFAULT_DOWNLOAD_FORMAT,
+        audio_quality: str = DEFAULT_DOWNLOAD_QUALITY,
         yt_dlp_cmd: Sequence[str] | None = None,
         ffmpeg_bin: str | None = None,
         runner: Callable[[Sequence[str], float], Any] | None = None,
@@ -1474,8 +1536,11 @@ class TrackDownloader:
         cookies_file: str | None = None,
     ) -> None:
         self.music_dir = os.path.abspath(os.path.expanduser(os.fspath(music_dir)))
-        self.audio_format = (audio_format or "mp3").strip().lstrip(".").lower() or "mp3"
-        self.audio_quality = str(audio_quality or "320").strip()
+        self.audio_format = (
+            (audio_format or DEFAULT_DOWNLOAD_FORMAT).strip().lstrip(".").lower()
+            or DEFAULT_DOWNLOAD_FORMAT
+        )
+        self.audio_quality = str(audio_quality or DEFAULT_DOWNLOAD_QUALITY).strip()
         self._yt_dlp_cmd = list(yt_dlp_cmd) if yt_dlp_cmd else None
         self._ffmpeg_bin = ffmpeg_bin
         self._runner = runner
@@ -2309,7 +2374,7 @@ class TrackDownloader:
         *,
         cancel_cb: Callable[[], bool] | None = None,
     ) -> tuple[bytes | None, Future[bytes | None] | None]:
-        if not track.cover_url or self.audio_format != "mp3":
+        if not track.cover_url or self.audio_format not in _COVER_EMBED_FORMATS:
             return None, None
         with self._cover_lock:
             cached = self._cover_cache.get(track.cover_url)
@@ -2339,7 +2404,7 @@ class TrackDownloader:
         return path
 
     def _fetch_cover(self, track: SpotifyTrack, tempdir: str) -> str | None:
-        if not track.cover_url or self.audio_format != "mp3":
+        if not track.cover_url or self.audio_format not in _COVER_EMBED_FORMATS:
             return None
         data = self._get_cover_bytes_cached(track.cover_url)
         return self._write_cover_file(data, tempdir)
@@ -2440,26 +2505,58 @@ class TrackDownloader:
             "-i",
             raw_path,
         ]
+        fmt = self.audio_format
+        has_video_cover = False
         if cover_path:
-            cmd += ["-i", cover_path, "-map", "0:a", "-map", "1:v"]
+            if fmt == "opus":
+                meta_dir = os.path.dirname(cover_path) or os.path.dirname(tagged_path)
+                ffmeta_path = _write_opus_cover_ffmetadata(cover_path, meta_dir)
+                if ffmeta_path:
+                    cmd += ["-i", ffmeta_path, "-map", "0:a", "-map_metadata", "1"]
+                else:
+                    cmd += ["-map", "0:a"]
+            elif fmt in ("mp3", "m4a", "flac"):
+                cmd += ["-i", cover_path, "-map", "0:a", "-map", "1:v"]
+                has_video_cover = True
+            else:
+                cmd += ["-map", "0:a"]
         else:
             cmd += ["-map", "0:a"]
         if stream_copy:
             cmd += ["-c:a", "copy"]
         else:
             cmd += self._audio_encode_args()
-        if cover_path:
-            cmd += [
-                "-c:v",
-                "copy",
-                "-id3v2_version",
-                "3",
-                "-metadata:s:v",
-                "title=Album cover",
-                "-metadata:s:v",
-                "comment=Cover (front)",
-            ]
-        if self.audio_format == "m4a":
+        if has_video_cover:
+            if fmt == "mp3":
+                cmd += [
+                    "-c:v",
+                    "copy",
+                    "-id3v2_version",
+                    "3",
+                    "-metadata:s:v",
+                    "title=Album cover",
+                    "-metadata:s:v",
+                    "comment=Cover (front)",
+                ]
+            elif fmt == "m4a":
+                cmd += [
+                    "-c:v",
+                    "copy",
+                    "-disposition:v:0",
+                    "attached_pic",
+                ]
+            elif fmt == "flac":
+                cmd += [
+                    "-c:v",
+                    "copy",
+                    "-disposition:v:0",
+                    "attached_pic",
+                    "-metadata:s:v",
+                    "title=Album cover",
+                    "-metadata:s:v",
+                    "comment=Cover (front)",
+                ]
+        if fmt == "m4a":
             cmd += ["-movflags", "+faststart"]
         cmd += [
             "-metadata",

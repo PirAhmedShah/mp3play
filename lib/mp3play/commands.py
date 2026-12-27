@@ -16,7 +16,11 @@ from typing import Any, Protocol, runtime_checkable
 
 from .models import (
     BUILTIN_EQ_PRESETS,
+    DEFAULT_DOWNLOAD_FORMAT,
+    DEFAULT_DOWNLOAD_QUALITY,
     DEFAULT_DOWNLOAD_WORKERS,
+    DOWNLOAD_FORMATS,
+    DOWNLOAD_QUALITIES,
     EQ_BAND_LABELS,
     MAX_DOWNLOAD_WORKERS,
     AudioSettings,
@@ -1209,6 +1213,14 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
             ctx.say(f"Spotify download workers: {clamped}", "ok")
         return
 
+    if sub in ("format", "fmt"):
+        _exec_spotify_format(ctx, rest)
+        return
+
+    if sub in ("quality", "qual", "bitrate"):
+        _exec_spotify_quality(ctx, rest)
+        return
+
     if sub in ("add", "append", "a"):
         if not rest:
             phase = getattr(ctx, "spotify_import_phase", "")
@@ -1245,7 +1257,7 @@ def _cmd_spotify(ctx: Any, arg: str) -> None:
         return
 
     raise ValueError(
-        f"usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | workers [1-{MAX_DOWNLOAD_WORKERS}] | auth [...] | retry | failed | status | cancel]"
+        f"usage: spotify [url | add <url> | replace <url> | dir [path] | download [on|off] | format [opus|m4a|mp3|flac] [quality] | quality [128|192|256|320|best] | workers [1-{MAX_DOWNLOAD_WORKERS}] | auth [...] | retry | failed | status | cancel]"
     )
 
 
@@ -1320,6 +1332,110 @@ def _cmd_auth(ctx: Any, arg: str) -> None:
     raise ValueError(
         "usage: auth [status | browser <name> | cookies <file> | spotify <id> <secret> | clear [all|youtube|browser|cookies|spotify]]"
     )
+
+
+def _parse_download_format_arg(raw: str) -> str:
+    clean = raw.strip().lstrip(".").lower()
+    if clean not in DOWNLOAD_FORMATS:
+        raise ValueError(
+            f"unknown download format: {raw} (available: {', '.join(DOWNLOAD_FORMATS)})"
+        )
+    return clean
+
+
+def _parse_download_quality_arg(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("best", "vbr", "auto"):
+        return "0"
+    if low.endswith("kbps"):
+        clean = low[:-4].strip()
+    elif low.endswith("k"):
+        clean = low[:-1].strip()
+    else:
+        clean = low
+    if clean not in DOWNLOAD_QUALITIES:
+        raise ValueError(
+            f"unknown download quality: {raw} (available: 128, 192, 256, 320, best)"
+        )
+    return clean
+
+
+def _exec_spotify_format(ctx: Any, rest: str) -> None:
+    setter = getattr(ctx, "set_spotify_format", None)
+    if not rest:
+        if callable(setter):
+            setter(None)
+        else:
+            cur = getattr(ctx, "download_format", DEFAULT_DOWNLOAD_FORMAT)
+            ctx.say(
+                f"Spotify download format: {cur} (available: {', '.join(DOWNLOAD_FORMATS)})",
+                "info",
+            )
+        return
+    toks = rest.split()
+    if len(toks) > 2:
+        raise ValueError("usage: spotify format [opus|m4a|mp3|flac] [128|192|256|320|best]")
+    fmt = _parse_download_format_arg(toks[0])
+    qual = _parse_download_quality_arg(toks[1]) if len(toks) == 2 else None
+    if callable(setter):
+        if qual is not None:
+            setter(fmt, qual)
+        else:
+            setter(fmt)
+    else:
+        if hasattr(ctx, "download_format"):
+            setattr(ctx, "download_format", fmt)
+        if qual is not None and hasattr(ctx, "download_quality"):
+            setattr(ctx, "download_quality", qual)
+        ctx.say(f"Spotify download format: {fmt}", "ok")
+
+
+def _exec_spotify_quality(ctx: Any, rest: str) -> None:
+    setter = getattr(ctx, "set_spotify_quality", None)
+    if not rest:
+        if callable(setter):
+            setter(None)
+        else:
+            cur = getattr(ctx, "download_quality", DEFAULT_DOWNLOAD_QUALITY)
+            ctx.say(
+                f"Spotify download quality: {cur} (available: 128, 192, 256, 320, best)",
+                "info",
+            )
+        return
+    toks = rest.split()
+    if len(toks) != 1:
+        raise ValueError("usage: spotify quality [128|192|256|320|best|0]")
+    qual = _parse_download_quality_arg(toks[0])
+    if callable(setter):
+        setter(qual)
+    else:
+        if hasattr(ctx, "download_quality"):
+            setattr(ctx, "download_quality", qual)
+        ctx.say(f"Spotify download quality: {qual}", "ok")
+
+
+def _cmd_format(ctx: Any, arg: str) -> None:
+    _exec_spotify_format(ctx, arg.strip())
+
+
+def _cmd_quality(ctx: Any, arg: str) -> None:
+    _exec_spotify_quality(ctx, arg.strip())
+
+
+def _complete_format(_ctx: Any, arg: str) -> list[str]:
+    done, cur, _ = _split_arg_tokens(arg)
+    if not done:
+        return _complete_prefix_static(_DOWNLOAD_FORMAT_OPTS, cur)
+    if len(done) == 1:
+        return _complete_prefix_static(_DOWNLOAD_QUALITY_OPTS, cur)
+    return []
+
+
+def _complete_quality(_ctx: Any, arg: str) -> list[str]:
+    done, cur, _ = _split_arg_tokens(arg)
+    if not done:
+        return _complete_prefix_static(_DOWNLOAD_QUALITY_OPTS, cur)
+    return []
 
 
 def _cmd_workers(ctx: Any, arg: str) -> None:
@@ -1523,12 +1639,16 @@ _SPOTIFY_SUB_OPTS: tuple[str, ...] = (
     "replace",
     "dir",
     "download",
+    "format",
+    "quality",
     "workers",
     "retry",
     "failed",
     "status",
     "cancel",
 )
+_DOWNLOAD_FORMAT_OPTS: tuple[str, ...] = ("opus", "m4a", "mp3", "flac")
+_DOWNLOAD_QUALITY_OPTS: tuple[str, ...] = ("best", "320", "256", "192", "128", "0")
 _SPOTIFY_RETRY_OPTS: tuple[str, ...] = ("all", "retryable")
 _AUTH_SUB_OPTS: tuple[str, ...] = ("status", "browser", "cookies", "spotify", "clear")
 _AUTH_BROWSER_OPTS: tuple[str, ...] = (
@@ -1715,10 +1835,16 @@ def _complete_spotify(ctx: Any, arg: str) -> list[str]:
             return _complete_path(cur)
         if sub in ("download", "dl"):
             return _complete_prefix_static(_ON_OFF_OPTS, cur)
+        if sub in ("format", "fmt"):
+            return _complete_prefix_static(_DOWNLOAD_FORMAT_OPTS, cur)
+        if sub in ("quality", "qual", "bitrate"):
+            return _complete_prefix_static(_DOWNLOAD_QUALITY_OPTS, cur)
         if sub in ("workers", "jobs", "concurrency"):
             return _complete_prefix_static(_WORKER_OPTS, cur)
         if sub in ("retry", "retry-failed"):
             return _complete_prefix_static(_SPOTIFY_RETRY_OPTS, cur)
+    elif len(done) == 2 and sub in ("format", "fmt"):
+        return _complete_prefix_static(_DOWNLOAD_QUALITY_OPTS, cur)
     return []
 
 
@@ -1960,10 +2086,28 @@ def _build_default_template() -> tuple[
             name="spotify",
             aliases=("sp", "spot"),
             category="Playlist & Queue",
-            usage="spotify [url|add|replace|dir|download|workers|auth|retry|failed|status|cancel]",
+            usage="spotify [url|add|replace|dir|download|format|quality|workers|auth|retry|failed|status|cancel]",
             summary="Import Spotify track/album/playlist or configure downloader",
             handler=_cmd_spotify,
             completer=_complete_spotify,
+        ),
+        CommandSpec(
+            name="format",
+            aliases=("fmt",),
+            category="Playlist & Queue",
+            usage="format [opus|m4a|mp3|flac] [128|192|256|320|best]",
+            summary="Show or set Spotify download audio format (and optional quality)",
+            handler=_cmd_format,
+            completer=_complete_format,
+        ),
+        CommandSpec(
+            name="quality",
+            aliases=("qual",),
+            category="Playlist & Queue",
+            usage="quality [128|192|256|320|best|0]",
+            summary="Show or set Spotify download audio quality/bitrate",
+            handler=_cmd_quality,
+            completer=_complete_quality,
         ),
         CommandSpec(
             name="auth",

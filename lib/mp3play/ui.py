@@ -149,7 +149,7 @@ _HELP_RIGHT_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "PLAYLIST & SPOTIFY",
         (
-            ("spotify [url|retry|failed]", "Import, retry failed, workers"),
+            ("spotify [url|format|retry]", "Import, format, workers, retry"),
             ("auth [status|browser|cookies]", "YouTube & Spotify auth"),
             ("add [-r] <path|url> / rm", "Edit playlist live"),
             ("queue / sort / filter", "Queue, sort, live filter"),
@@ -3207,7 +3207,7 @@ class TerminalRenderer:
         inner_w = max(4, width - 4)
         phase = snapshot.spotify_phase or "input"
         music_dir = snapshot.spotify_music_dir or "~/Music"
-        fmt_label = snapshot.spotify_format or "mp3 320k"
+        fmt_label = snapshot.spotify_format or "opus 320k"
 
         # Compute exact phase-specific fingerprint (slicing only visible preview/active rows)
         if phase == "input":

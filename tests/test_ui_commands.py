@@ -408,6 +408,14 @@ class MockCommandContext:
     def set_spotify_download_missing(self, enabled: bool | None = None) -> None:
         self._rec("set_spotify_download_missing", enabled)
 
+    def set_spotify_format(
+        self, fmt: str | None = None, quality: str | None = None
+    ) -> None:
+        self._rec("set_spotify_format", fmt, quality)
+
+    def set_spotify_quality(self, quality: str | None = None) -> None:
+        self._rec("set_spotify_quality", quality)
+
     # Live search & modal hooks
     def update_search(self, query: str) -> list[int]:
         self._rec("update_search", query)
@@ -1388,6 +1396,24 @@ class TestCommandRegistry(unittest.TestCase):
         self.assertEqual(self.reg.complete(self.ctx, "spotify a"), ("spotify add", ["add"]))
         self.assertEqual(self.reg.complete(self.ctx, "spotify dl o"), ("spotify dl o", ["on", "off"]))
         self.assertEqual(self.reg.complete(self.ctx, "spotify dir ~"), ("spotify dir ~/", ["~/"]))
+        self.assertEqual(self.reg.complete(self.ctx, "spotify fo"), ("spotify format", ["format"]))
+        self.assertEqual(
+            self.reg.complete(self.ctx, "spotify format "),
+            ("spotify format ", ["opus", "m4a", "mp3", "flac"]),
+        )
+        self.assertEqual(
+            self.reg.complete(self.ctx, "spotify format mp3 b"),
+            ("spotify format mp3 best", ["best"]),
+        )
+        self.assertEqual(self.reg.complete(self.ctx, "spotify qual"), ("spotify quality", ["quality"]))
+        self.assertEqual(
+            self.reg.complete(self.ctx, "format m"),
+            ("format m", ["m4a", "mp3"]),
+        )
+        self.assertEqual(
+            self.reg.complete(self.ctx, "quality 1"),
+            ("quality 1", ["192", "128"]),
+        )
 
         # Argument completion: theme, eq presets/bands, sort + dir, bookmarks, tilde/paths
         self.assertEqual(self.reg.complete(self.ctx, "theme dr"), ("theme dracula", ["dracula"]))
@@ -1476,6 +1502,29 @@ class TestCommandRegistry(unittest.TestCase):
         self.assertEqual(self.ctx.calls[-1], ("set_spotify_download_missing", (False,), {}))
         self.reg.execute(self.ctx, "spotify download on")
         self.assertEqual(self.ctx.calls[-1], ("set_spotify_download_missing", (True,), {}))
+        self.reg.execute(self.ctx, "spotify format")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_format", (None, None), {}))
+        self.reg.execute(self.ctx, "spotify format m4a")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_format", ("m4a", None), {}))
+        self.reg.execute(self.ctx, "spotify format mp3 192")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_format", ("mp3", "192"), {}))
+        self.reg.execute(self.ctx, "spotify fmt opus best")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_format", ("opus", "0"), {}))
+        self.reg.execute(self.ctx, "spotify quality")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_quality", (None,), {}))
+        self.reg.execute(self.ctx, "spotify quality best")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_quality", ("0",), {}))
+        self.reg.execute(self.ctx, "format flac")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_format", ("flac", None), {}))
+        self.reg.execute(self.ctx, "fmt m4a 256k")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_format", ("m4a", "256"), {}))
+        self.reg.execute(self.ctx, "quality 256")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_quality", ("256",), {}))
+        self.reg.execute(self.ctx, "qual best")
+        self.assertEqual(self.ctx.calls[-1], ("set_spotify_quality", ("0",), {}))
+        for bad_fmt in ("spotify format wav", "format ogg", "spotify format mp3 999", "spotify quality 999", "quality nope"):
+            with self.assertRaises(ValueError):
+                self.reg.execute(self.ctx, bad_fmt)
 
         # Bare Spotify URL/URI paste at NORMAL prompt
         self.reg.execute(self.ctx, album_url)
