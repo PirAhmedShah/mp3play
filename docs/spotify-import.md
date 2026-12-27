@@ -124,7 +124,7 @@ Downloaded files are written flat into `~/Music/` as `<Artist> - <Title>.<ext>` 
 
 ## Parallel downloads, preview guards & configuration
 
-Missing tracks are deduplicated by canonical song key before downloading and fetched concurrently across a bounded worker pool (`1-32`, default `4`; `2-6` recommended to avoid YouTube bot checks) while preserving exact Spotify playlist order. Repeated entries in a playlist (or across multiple URLs in one command) are downloaded only once. Cancelling an import (`Esc` or `spotify cancel`) stops queued and active downloads while keeping any already-completed files registered in the library cache.
+Missing tracks are deduplicated by canonical song key before downloading and fetched concurrently across a bounded worker pool (`1-32`, default `4`; `2-6` recommended to avoid YouTube bot checks) while preserving exact Spotify playlist order. Repeated entries in a playlist (or across multiple URLs in one command) are downloaded only once. For memory and CPU stability up to 32 workers, `mp3play` reuses a single persistent Node.js JS-challenge worker with an in-memory compiled solver cache, loads browser/file cookies once single-flight across workers, auto-scales per-worker fragment concurrency (`4` for `<=4` workers, `2` for `5-8`, `1` for `>8`), and bounds/nices background `ffprobe`/`ffmpeg` subprocesses. Cancelling an import (`Esc` or `spotify cancel`) stops queued and active downloads while keeping any already-completed files registered in the library cache.
 
 Downloaded candidates are validated against four guards so SoundCloud 30s Go+ previews and wrong uploads are never accepted:
 

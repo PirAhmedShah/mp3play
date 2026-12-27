@@ -41,6 +41,7 @@ __all__ = [
     "SearchCandidate",
     "TrackDownloader",
     "classify_download_error",
+    "recommended_concurrent_fragments",
     "score_candidate",
     "select_candidate",
     "select_candidates",
@@ -49,6 +50,47 @@ __all__ = [
 _LAZY_LOCK = threading.Lock()
 _ORIG_URLOPEN: Any = None
 _SEQ_MATCHER_CLS: Any = None
+_UNSET = object()
+
+
+def recommended_concurrent_fragments(max_workers: int) -> int:
+    """Scale per-worker yt-dlp fragment concurrency down at high worker counts."""
+    try:
+        w = int(max_workers)
+    except (TypeError, ValueError):
+        return _DEFAULT_CONCURRENT_FRAGMENTS
+    if w <= 4:
+        return _DEFAULT_CONCURRENT_FRAGMENTS
+    if w <= 8:
+        return 2
+    return 1
+
+
+def _lower_proc_priority(pid: int) -> None:
+    """Best-effort lower scheduling priority (nice +10) for background subprocesses."""
+    if os.name != "posix":
+        return
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, 10)
+    except (AttributeError, OSError):
+        pass
+
+
+def _acquire_sem_cancellable(
+    sem: threading.BoundedSemaphore,
+    cancel_cb: Callable[[], bool] | None,
+) -> None:
+    if cancel_cb is None:
+        sem.acquire()
+        return
+    while True:
+        if cancel_cb():
+            raise DownloadCancelledError("download cancelled")
+        if sem.acquire(timeout=_CANCEL_POLL_INTERVAL):
+            if cancel_cb():
+                sem.release()
+                raise DownloadCancelledError("download cancelled")
+            return
 
 
 def _ensure_urllib() -> Any:
@@ -1577,6 +1619,9 @@ class TrackDownloader:
         self._ydl_lock = threading.Lock()
         self._ydl_instances: list[Any] = []
         self._ydl_gen: int = 0
+        self._cookiejar_lock = threading.Lock()
+        self._shared_cookiejar: Any = _UNSET
+        self._jsc_acquired: bool = False
 
         # Cover art HTTP keep-alive session, single-flight cache, and async fetcher.
         self._http_lock = threading.Lock()
@@ -1587,9 +1632,12 @@ class TrackDownloader:
         self._cover_pool_lock = threading.Lock()
         self._cover_pool: ThreadPoolExecutor | None = None
 
-        # Atomic final destination placement lock & CPU-bounded real transcode limiter.
+        # Atomic final destination placement lock & CPU-bounded real transcode/subprocess limiters.
         self._dest_lock = threading.Lock()
         self._encode_sem = threading.BoundedSemaphore(max(1, os.cpu_count() or 2))
+        self._subproc_sem = threading.BoundedSemaphore(
+            max(2, min(8, (os.cpu_count() or 2) * 2))
+        )
         self._resolved_ffmpeg: str | None = None
         self._resolved_ffprobe: str | None = None
         self._ffprobe_checked: bool = False
@@ -1608,13 +1656,26 @@ class TrackDownloader:
             self._ydl_gen += 1
             instances = list(self._ydl_instances)
             self._ydl_instances.clear()
-        for ydl in instances:
+            jsc_was_acquired = self._jsc_acquired
+            self._jsc_acquired = False
+        with self._cookiejar_lock:
+            self._shared_cookiejar = _UNSET
+        for idx, ydl in enumerate(instances):
+            if idx > 0 and isinstance(getattr(ydl, "params", None), dict):
+                ydl.params.pop("cookiefile", None)
             close_fn = getattr(ydl, "close", None)
             if callable(close_fn):
                 try:
                     close_fn()
                 except Exception:
                     pass
+        if jsc_was_acquired:
+            try:
+                from .yt_jsc import release_persistent_worker
+
+                release_persistent_worker()
+            except Exception:
+                pass
 
         with self._http_lock:
             session = self._http_session
@@ -1762,6 +1823,10 @@ class TrackDownloader:
         if not ffprobe or not os.path.isfile(path):
             return None
         try:
+            _acquire_sem_cancellable(self._subproc_sem, cancel_cb)
+        except DownloadCancelledError:
+            raise
+        try:
             res = self._run(
                 [
                     ffprobe,
@@ -1780,6 +1845,8 @@ class TrackDownloader:
             raise
         except Exception:
             return None
+        finally:
+            self._subproc_sem.release()
         if self._returncode(res) != 0:
             return None
         raw = self._stdout(res).strip().splitlines()
@@ -1917,9 +1984,34 @@ class TrackDownloader:
         js_runtimes = self._detect_js_runtimes()
         if js_runtimes:
             opts["js_runtimes"] = js_runtimes
+            if self._runner is None and "node" in js_runtimes:
+                try:
+                    from .yt_jsc import (
+                        acquire_persistent_worker,
+                        register_persistent_node_jcp,
+                    )
+
+                    if register_persistent_node_jcp():
+                        with self._ydl_lock:
+                            if not self._jsc_acquired and self._ydl_gen == cur_gen:
+                                acquire_persistent_worker()
+                                self._jsc_acquired = True
+                except Exception:
+                    pass
         if not self._has_yt_dlp_ejs():
             opts["remote_components"] = ["ejs:github"]
-        ydl = yt_dlp_mod.YoutubeDL(opts)
+        ydl_cls = yt_dlp_mod.YoutubeDL
+        ydl = ydl_cls(opts)
+        if (self.cookies_file or self.cookies_from_browser) and hasattr(ydl_cls, "cookiejar"):
+            with self._cookiejar_lock:
+                if self._shared_cookiejar is _UNSET:
+                    try:
+                        self._shared_cookiejar = ydl.cookiejar
+                    except Exception:
+                        # Let normal yt-dlp error reporting handle cookie load failures per call.
+                        pass
+                else:
+                    ydl.__dict__["cookiejar"] = self._shared_cookiejar
         state = _YdlWorkerState(ydl=ydl, opts=opts, logger=logger, gen=cur_gen)
         holder.append(state)
 
@@ -1992,6 +2084,7 @@ class TrackDownloader:
             proc = subprocess.Popen(list(cmd), **popen_kwargs)
         except FileNotFoundError as exc:
             raise DownloadError(f"executable not found: {cmd[0]}") from exc
+        _lower_proc_priority(proc.pid)
 
         assert proc.stdout is not None and proc.stderr is not None
         out_fd = proc.stdout.fileno()
@@ -2129,6 +2222,7 @@ class TrackDownloader:
             proc = subprocess.Popen(list(cmd), **popen_kwargs)
         except FileNotFoundError as exc:
             raise DownloadError(f"executable not found: {cmd[0]}") from exc
+        _lower_proc_priority(proc.pid)
 
         deadline = time.monotonic() + float(timeout)
         while True:
@@ -2466,21 +2560,12 @@ class TrackDownloader:
         cancel_cb: Callable[[], bool] | None = None,
         is_transcode: bool = True,
     ) -> Any:
-        """Run ffmpeg, bounding concurrent real CPU-heavy transcodes to cpu_count()."""
-        if not is_transcode or self._runner is not None:
+        """Run ffmpeg, bounding real transcodes to cpu_count() and remuxes to _subproc_sem."""
+        if self._runner is not None:
             return self._run(cmd, timeout, cancel_cb=cancel_cb)
-        sem = self._encode_sem
-        if cancel_cb is None:
-            sem.acquire()
-        else:
-            while True:
-                if cancel_cb():
-                    raise DownloadCancelledError("download cancelled")
-                if sem.acquire(timeout=_CANCEL_POLL_INTERVAL):
-                    break
+        sem = self._encode_sem if is_transcode else self._subproc_sem
+        _acquire_sem_cancellable(sem, cancel_cb)
         try:
-            if cancel_cb is not None and cancel_cb():
-                raise DownloadCancelledError("download cancelled")
             return self._run(cmd, timeout, cancel_cb=cancel_cb)
         finally:
             sem.release()

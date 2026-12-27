@@ -1116,5 +1116,218 @@ class TestRobustFailureHandlingAndRetry(unittest.TestCase):
             self.assertEqual(len(calls), 1)
 
 
+class TestHighWorkerMemorySafety(unittest.TestCase):
+    """Verify persistent Node JSC solver, shared cookiejar, fragment scaling, and subprocess bounds."""
+
+    def test_persistent_node_worker_32_threads_single_spawn_restart_and_shutdown(self) -> None:
+        import shutil
+        import signal
+        import subprocess
+        from concurrent.futures import ThreadPoolExecutor
+
+        from mp3play.yt_jsc import PersistentNodeWorker
+
+        node_path = shutil.which("node")
+        if not node_path:
+            self.skipTest("node runtime not installed")
+
+        # Detect installed Node version tuple for permission flag compatibility.
+        ver_raw = subprocess.run(
+            [node_path, "--version"], capture_output=True, text=True, check=True
+        ).stdout.strip().lstrip("v")
+        ver_tuple = tuple(int(p) for p in ver_raw.split(".")[:3])
+
+        # Minimal jsc stub implementing yt-dlp EJS contract (player -> output_preprocessed -> solvers).
+        stub_boot = r"""
+        var jsc = {
+          default: function(input) {
+            const pre = "_result.n = (x) => 'N:' + x.split('').reverse().join(''); _result.sig = (s) => 'S:' + s.toUpperCase();";
+            const obj = { n: null, sig: null };
+            Function("_result", pre)(obj);
+            const responses = input.requests.map((req) => {
+              const fn = obj[req.type];
+              const data = {};
+              for (const ch of req.challenges) data[ch] = fn(ch);
+              return { type: "result", data };
+            });
+            const out = { type: "result", responses };
+            if (input.type === "player" && input.output_preprocessed) {
+              out.preprocessed_player = pre;
+            }
+            return out;
+          }
+        };
+        """
+
+        worker = PersistentNodeWorker()
+        player_fetches = 0
+        fetch_lock = threading.Lock()
+        barrier = threading.Barrier(32)
+
+        def _fetch_player() -> str:
+            nonlocal player_fetches
+            with fetch_lock:
+                player_fetches += 1
+            time.sleep(0.05)  # widen race window so all 32 threads collide on single-flight
+            return "/* fake player js */"
+
+        def _solve_one(idx: int) -> dict[str, Any]:
+            barrier.wait(timeout=10.0)
+            return worker.solve(
+                player_url="https://www.youtube.com/s/player/abc123/base.js",
+                requests_payload=[
+                    {"type": "n", "challenges": [f"ch{idx}"]},
+                    {"type": "sig", "challenges": [f"sig{idx}"]},
+                ],
+                get_player_fn=_fetch_player,
+                get_boot_fn=lambda: stub_boot,
+                node_path=node_path,
+                version_tuple=ver_tuple,
+            )
+
+        try:
+            with ThreadPoolExecutor(max_workers=32) as pool:
+                results = list(pool.map(_solve_one, range(32)))
+
+            self.assertEqual(len(results), 32)
+            for idx, res in enumerate(results):
+                self.assertEqual(res.get("type"), "result")
+                resps = res.get("responses") or []
+                self.assertEqual(resps[0]["data"][f"ch{idx}"], "N:" + f"ch{idx}"[::-1])
+                self.assertEqual(resps[1]["data"][f"sig{idx}"], f"S:SIG{idx}")
+
+            st = worker.stats()
+            self.assertEqual(player_fetches, 1, "base.js must be fetched exactly once across 32 threads")
+            self.assertEqual(st["spawns"], 1, "only 1 persistent node process may be spawned")
+            self.assertEqual(st["cold_solves"], 1)
+            self.assertEqual(st["warm_solves"], 31)
+            first_pid = st["pid"]
+            self.assertIsNotNone(first_pid)
+
+            # Kill the persistent Node process mid-flight and verify transparent auto-restart.
+            os.kill(first_pid, signal.SIGKILL)
+            time.sleep(0.05)
+            res_after = worker.solve(
+                player_url="https://www.youtube.com/s/player/abc123/base.js",
+                requests_payload=[{"type": "n", "challenges": ["recover"]}],
+                get_player_fn=_fetch_player,
+                get_boot_fn=lambda: stub_boot,
+                node_path=node_path,
+                version_tuple=ver_tuple,
+            )
+            self.assertEqual(res_after["responses"][0]["data"]["recover"], "N:revocer")
+            st2 = worker.stats()
+            self.assertEqual(st2["spawns"], 2)
+            second_pid = st2["pid"]
+            self.assertIsNotNone(second_pid)
+            self.assertNotEqual(second_pid, first_pid)
+        finally:
+            pid_before_shutdown = worker.stats()["pid"]
+            worker.shutdown()
+
+        self.assertIsNone(worker.stats()["pid"])
+        if pid_before_shutdown is not None:
+            alive = True
+            try:
+                os.kill(pid_before_shutdown, 0)
+            except ProcessLookupError:
+                alive = False
+            self.assertFalse(alive, f"node worker pid {pid_before_shutdown} leaked after shutdown")
+
+    def test_register_persistent_node_jcp_idempotent_and_preferred(self) -> None:
+        from mp3play.yt_jsc import register_persistent_node_jcp
+
+        try:
+            from yt_dlp.extractor.youtube.jsc._builtin.node import NodeJCP
+            from yt_dlp.extractor.youtube.jsc._registry import (
+                _jsc_preferences,
+                _jsc_providers,
+            )
+        except ImportError:
+            self.skipTest("yt_dlp JSC provider API not available")
+
+        self.assertTrue(register_persistent_node_jcp())
+        self.assertTrue(register_persistent_node_jcp())  # idempotent
+        self.assertIn("Mp3PlayNode", _jsc_providers.value)
+        mp3_cls = _jsc_providers.value["Mp3PlayNode"]
+        mp3_dummy = object.__new__(mp3_cls)
+        node_dummy = object.__new__(NodeJCP)
+        mp3_score = sum(p(mp3_dummy, []) for p in _jsc_preferences.value)
+        node_score = sum(p(node_dummy, []) for p in _jsc_preferences.value)
+        self.assertGreater(mp3_score, node_score)
+
+    def test_shared_cookiejar_single_flight_and_fragment_scaling(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from mp3play.downloader import recommended_concurrent_fragments
+        from mp3play.models import AppConfig
+        from mp3play.spotify_import import build_importer
+
+        self.assertEqual(recommended_concurrent_fragments(1), 4)
+        self.assertEqual(recommended_concurrent_fragments(4), 4)
+        self.assertEqual(recommended_concurrent_fragments(6), 2)
+        self.assertEqual(recommended_concurrent_fragments(8), 2)
+        self.assertEqual(recommended_concurrent_fragments(16), 1)
+        self.assertEqual(recommended_concurrent_fragments(32), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            imp32 = build_importer(AppConfig(), music_dir=root, max_workers=32)
+            try:
+                self.assertEqual(imp32.downloader.concurrent_fragments, 1)
+            finally:
+                imp32.close()
+
+            cookie_file = root / "cookies.txt"
+            cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+            import sys
+            import yt_dlp
+
+            ydl_mod = sys.modules[yt_dlp.YoutubeDL.__module__]
+            orig_load = ydl_mod.load_cookies
+            load_calls = 0
+
+            def _counting_load(*a, **kw):
+                nonlocal load_calls
+                load_calls += 1
+                return orig_load(*a, **kw)
+
+            with mock.patch.object(ydl_mod, "load_cookies", side_effect=_counting_load):
+                with TrackDownloader(
+                    root, cookies_file=str(cookie_file), use_python_api=True
+                ) as dl:
+                    def _get_jar(_i: int) -> int:
+                        st = dl._get_ydl_state()
+                        return id(st.ydl.cookiejar)
+
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        jar_ids = list(pool.map(_get_jar, range(8)))
+
+            self.assertEqual(len(set(jar_ids)), 1, "all worker threads must share 1 cookiejar")
+            self.assertEqual(load_calls, 1)
+
+    def test_subproc_sem_cancellation_on_remux_and_ffprobe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dummy = root / "sample.opus"
+            dummy.write_bytes(b"OggS")
+            with TrackDownloader(root, audio_format="opus") as dl:
+                cap = max(2, min(8, (os.cpu_count() or 2) * 2))
+                for _ in range(cap):
+                    dl._subproc_sem.acquire()
+                try:
+                    with self.assertRaises(DownloadCancelledError):
+                        dl._run_ffmpeg_transcode(
+                            ["ffmpeg"], 5.0, cancel_cb=lambda: True, is_transcode=False
+                        )
+                    if dl._ffprobe():
+                        with self.assertRaises(DownloadCancelledError):
+                            dl._probe_audio_duration(str(dummy), cancel_cb=lambda: True)
+                finally:
+                    for _ in range(cap):
+                        dl._subproc_sem.release()
+
+
 if __name__ == "__main__":
     unittest.main()

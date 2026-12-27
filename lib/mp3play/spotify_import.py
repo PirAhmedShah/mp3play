@@ -25,6 +25,7 @@ from .downloader import (
     DownloadFailureInfo,
     TrackDownloader,
     classify_download_error,
+    recommended_concurrent_fragments,
 )
 from .library import SongLibrary
 from .models import (
@@ -299,6 +300,7 @@ class SpotifyImporter:
                 self.music_dir,
                 audio_format=audio_format,
                 audio_quality=audio_quality,
+                concurrent_fragments=recommended_concurrent_fragments(self.max_workers),
             )
         )
 
@@ -1330,6 +1332,7 @@ def build_importer(
         resolved_music,
         audio_format=config.download_format,
         audio_quality=config.download_quality,
+        concurrent_fragments=recommended_concurrent_fragments(resolved_workers),
         cookies_from_browser=resolved_cfb,
         cookies_file=resolved_cf,
     )
